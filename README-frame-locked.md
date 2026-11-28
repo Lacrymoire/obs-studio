@@ -28,8 +28,9 @@ game timeline, slightly delayed. On top of that:
   get a fixed cadence (for example every second frame of a 120 fps game on a
   60 fps canvas). Uncapped games, and fast games whose rate fits no pattern,
   fall back to the plain buffered mode at real-time speed.
-- **Frame generation.** DLSS multi-frame generation bursts are spread over the
-  render interval and recorded in order.
+- **Frame generation.** The bursts of DLSS multi-frame generation and the
+  pairs of the driver's 2x generation (NVIDIA Smooth Motion) are spread over
+  the render interval and recorded in order.
 - **Every graphics API.** Direct3D 9, 10, 11, 12, OpenGL and Vulkan.
 - **Overlays.** With "Capture third-party overlays" off, the RivaTuner (RTSS)
   on-screen display stays out of the video.

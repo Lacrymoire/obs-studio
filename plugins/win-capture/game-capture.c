@@ -210,13 +210,26 @@ struct game_capture_config {
  * leave it empty), and ends when LOCK_BURST_EXIT or fewer are short; a
  * normal game's catch-up doubles never reach it.  In burst mode the frames
  * are chosen by the paced times (lock_select_raw) unless the paced rate sits
- * on a whole- or half-frame cadence (a capped game: 2x of 60, 6x of 20). */
+ * on a whole- or half-frame cadence (a capped game: 2x of 60, 6x of 20).
+ *
+ * The lead (paced time less present time) is limited by the present's place
+ * in its burst: the j-th present after a burst's first (j presents in a row
+ * closer than LOCK_BURST_POS_GAP x the mean) gets at most j + LOCK_BURST_SLACK
+ * mean intervals.  A burst that comes early (the game catching up after a
+ * slow moment) would otherwise leave a lead that nothing takes back: with the
+ * flat limit of four intervals up to 33.0.1-39, NVIDIA Smooth Motion (2x from
+ * the driver, pairs 0.5 ms apart) sat at a lead of three intervals, the frame
+ * due was then one slot older than the ring allows right after a pair
+ * arrived, and every second frame was recorded twice; the picture was also
+ * that lead later than the sound.  The same limit bunched the last presents
+ * of a 6x burst. */
 #define LOCK_BURST_WIN 24
 #define LOCK_BURST_GAP 0.3
 #define LOCK_BURST_GAP_MAX_NS 2500000.0 /* and short outright: a stall in the window does not make 8 ms gaps short */
 #define LOCK_BURST_ENTER 9  /* of LOCK_BURST_WIN (2x generation: half the gaps) */
 #define LOCK_BURST_EXIT 2   /* of LOCK_BURST_WIN */
-#define LOCK_BURST_CAP 4.0  /* a paced time at most this many mean intervals after the present */
+#define LOCK_BURST_POS_GAP 0.5 /* a present this close to the one before (x the mean) is in the same burst */
+#define LOCK_BURST_SLACK 1.0   /* lead allowed to a burst's first present, in mean intervals */
 #define LOCK_BURST_LONG 1.5 /* a burst stream is bimodal: gaps under LOCK_BURST_GAP or over LOCK_BURST_LONG x the mean */
 #define LOCK_BURST_MID_MAX 3 /* gaps between the two allowed in the window (jitter), more is a game speeding up */
 #define CADENCE_BURST_MAX_N 2
@@ -403,6 +416,7 @@ struct game_capture {
 		uint64_t burst_gaps[LOCK_BURST_WIN];
 		bool burst_short[LOCK_BURST_WIN];
 		uint32_t burst_head, burst_n, burst_short_n;
+		uint32_t burst_pos;      /* presents since the first of this burst (lock_pace's lead limit) */
 		uint64_t burst_sum;
 		double burst_step_ns;    /* mean gap over the window: the paced spacing */
 		bool burst;              /* burst mode: presents paced out, frames chosen by the paced times */
@@ -806,6 +820,14 @@ static uint64_t lock_pace(struct game_capture *gc, uint64_t time_ns)
 			gc->lock.burst_short_n++;
 		gc->lock.burst_head = (i + 1) % LOCK_BURST_WIN;
 		gc->lock.burst_step_ns = mean;
+		/* the place in the burst (0 = its first present); a run longer than
+		 * the window is no burst, the count stops there */
+		if ((double)gap < LOCK_BURST_POS_GAP * mean) {
+			if (gc->lock.burst_pos < LOCK_BURST_WIN)
+				gc->lock.burst_pos++;
+		} else {
+			gc->lock.burst_pos = 0;
+		}
 
 		if (gc->lock.burst_n == LOCK_BURST_WIN) {
 			if (!gc->lock.burst && gc->lock.burst_short_n >= LOCK_BURST_ENTER &&
@@ -828,7 +850,8 @@ static uint64_t lock_pace(struct game_capture *gc, uint64_t time_ns)
 
 	if (gc->lock.burst) {
 		const uint64_t step = (uint64_t)gc->lock.burst_step_ns;
-		const uint64_t cap = time_ns + (uint64_t)(LOCK_BURST_CAP * gc->lock.burst_step_ns);
+		const uint64_t cap = time_ns + (uint64_t)(((double)gc->lock.burst_pos + LOCK_BURST_SLACK) *
+							  gc->lock.burst_step_ns);
 
 		if (gc->lock.burst_paced_last_ns && gc->lock.burst_paced_last_ns + step > paced)
 			paced = gc->lock.burst_paced_last_ns + step;
@@ -836,7 +859,9 @@ static uint64_t lock_pace(struct game_capture *gc, uint64_t time_ns)
 			paced = cap;
 	}
 	/* never a step back: the cap follows the mean gap, which drops when a
-	 * long gap leaves the window, and a stream leaving burst mode returns to
+	 * long gap leaves the window, a burst that comes early has its first
+	 * present capped below the last one of the burst before, and a stream
+	 * leaving burst mode returns to
 	 * its present times while the last paced time may still be ahead of
 	 * them; a paced time before the previous one would read as a pause of
 	 * 2^64 ns in lock_add (a false re-anchor) */
@@ -1506,7 +1531,8 @@ static bool ring_open(struct game_capture *gc, gs_texture_t *slot0)
  * least lock_delay needs for a game at or below the output rate, and grows
  * only when this game needs more: a present rate above the output rate makes
  * the delay span more frames, and a frame-generation stream presents a whole
- * burst at once (Phase 8: about 4 x the factor, 24 for 6x).  The need has to
+ * burst at once (Phase 8: about 4 x the factor, 24 for 6x; and the frames the
+ * delay spans plus the burst and the pacer's lead, 9 for 2x of 30 fps).  The need has to
  * hold for RING_GROW_SUSTAIN_NS (a loading screen running fast for a moment
  * does not count), the rate term stops at RING_GROW_MAX_RATE x the output rate
  * except for frame-generation bursts (faster is a menu clock, where lock_delay
@@ -1565,11 +1591,19 @@ static void ring_grow_check(struct game_capture *gc)
 		why = gc->lock.burst ? "frame-generation bursts" : "present rate";
 	}
 	if (gc->lock.burst) {
-		/* and never below 4 x the factor (Phase 8's rule): presents per
-		 * burst = gaps in the window over runs of short gaps */
+		/* presents per burst = gaps in the window over runs of short gaps */
 		const uint32_t runs = lock_burst_runs(gc);
 		const uint32_t factor = runs ? (LOCK_BURST_WIN + runs / 2) / runs : 1;
 
+		/* a burst is in the ring from its present on, its frames are due
+		 * up to factor - 1 + LOCK_BURST_SLACK paced intervals later
+		 * (lock_pace), and the tick falls between two paced times: the
+		 * frame due right after a burst arrived is that many slots older
+		 * than the delay alone says (33.0.1-39 left them out and 2x
+		 * generation at 60 presents/s got 8 slots where the frame due
+		 * could be the 7th back; ring_tick allows ring - 3) */
+		needed += factor + (uint32_t)ceil(LOCK_BURST_SLACK);
+		/* and never below 4 x the factor (Phase 8's rule) */
 		if (4 * factor > needed)
 			needed = 4 * factor;
 	}
