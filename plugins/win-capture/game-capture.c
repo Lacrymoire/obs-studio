@@ -1,5 +1,7 @@
+#include <errno.h>
 #include <inttypes.h>
 #include <math.h>
+#include <stdarg.h>
 #include <obs-module.h>
 #include <obs-hotkey.h>
 #include <util/dstr.h>
@@ -232,6 +234,21 @@ struct game_capture_config {
 #define LOCK_BURST_SLACK 1.0   /* lead allowed to a burst's first present, in mean intervals */
 #define LOCK_BURST_LONG 1.5 /* a burst stream is bimodal: gaps under LOCK_BURST_GAP or over LOCK_BURST_LONG x the mean */
 #define LOCK_BURST_MID_MAX 3 /* gaps between the two allowed in the window (jitter), more is a game speeding up */
+/* a gap longer than this x the window's mean is a stall (a loading hitch, an
+ * alt-tab), not the stream's rhythm: it enters the window as this much.  Left
+ * whole, a 5 s stall in 2x generation at 60/s made the mean (the paced step)
+ * 220 ms and every later gap look close, the paced times ran ahead of the
+ * presents by about the stall's length and frames were doubled for as long
+ * (33.0.1-40).  The longest real gap of a 6x stream is 5.2 x the mean. */
+#define LOCK_BURST_STALL 12.0
+/* The size of a burst (lock_burst_measure) is read off the runs of short gaps
+ * the window holds whole, a long gap before and after: their median + 1 is
+ * the factor the ring and the delay are sized by, the longest is as far into a
+ * burst as a present can be.  A present further in than that (the game leaving
+ * for a fast menu, whose every gap is short against the old mean until burst
+ * mode ends) keeps the lead limit of a burst's last present; up to 33.0.1-41
+ * the place counted on to 24 and such a present could be paced 120 to 140 ms
+ * ahead for a fifth of a second. */
 #define CADENCE_BURST_MAX_N 2
 /* Phase 6 cadence (see cadence_choose): m output ticks per n game frames */
 #define CADENCE_KEEP 0.03      /* residual (paced tick rate / output rate - 1) a cadence may drift to before it is re-chosen */
@@ -239,7 +256,8 @@ struct game_capture_config {
 #define CADENCE_FINE 0.0025    /* residual a cycle with planned repeats or uneven skips is chosen in */
 #define CADENCE_MAX_N 64       /* longest cycle in game frames */
 /* a game faster than the output (see cadence_choose): true speed unless a pattern fits closely */
-#define CADENCE_EVEN 0.01                       /* "every nth frame" (1/2, 1/3 ...) is chosen within this */
+#define CADENCE_EVEN 0.01                       /* "every nth frame" (1/2, 1/3, 1/4) is chosen within this */
+#define CADENCE_EVEN_MAX_N 4                    /* ... up to this n (1/5 and beyond, 300 fps and up, only when exact) */
 #define CADENCE_EVEN_KEEP (1.5 * CADENCE_EVEN)  /* ... and held to this */
 #define CADENCE_FINE_KEEP (2.0 * CADENCE_FINE)  /* an exact cycle (2/3, 5/12) is held to this */
 #define CADENCE_FAST_MAX_N 12                   /* longest cycle for a fast game */
@@ -329,7 +347,11 @@ struct game_capture {
 	uint32_t ring_wanted;
 	uint32_t ring_cap_logged; /* hook_info.frame_ring_cap last reported */
 	uint64_t ring_need_ns;
+	uint32_t ring_need_min; /* the smallest need seen since ring_need_ns */
 	uint64_t ring_grow_ns;
+	/* lagged ticks as evidence that the ring is too small (ring_grow_check) */
+	uint32_t ring_lag_n, ring_lag_ticks, ring_lag_last, ring_lag_extra;
+	bool ring_lag_short, ring_lag_logged;
 	uint64_t vram_log_ns; /* last video-memory log line */
 
 	/* frame-locked capture: Phase 2 frame ring (see ring_tick).  size is 0
@@ -373,6 +395,7 @@ struct game_capture {
 		double pos;              /* position of the chosen frame within its tick window */
 		double smooth_ns;        /* smoothed present time of the shown frame */
 		uint64_t repeats, skips, starved, lagged;
+		bool lagged_now; /* this tick the frame due was older than the ring holds */
 		bool starved_now;        /* this tick's choice was clamped to the newest frame */
 		/* Phase 5 game-clock output (see game_clock_tick) */
 		bool vfr;                /* engaged: the game is the slower clock */
@@ -417,6 +440,8 @@ struct game_capture {
 		bool burst_short[LOCK_BURST_WIN];
 		uint32_t burst_head, burst_n, burst_short_n;
 		uint32_t burst_pos;      /* presents since the first of this burst (lock_pace's lead limit) */
+		uint32_t burst_factor;   /* presents per burst (lock_burst_measure) */
+		uint32_t burst_run_max;  /* short gaps in the longest whole burst of the window */
 		uint64_t burst_sum;
 		double burst_step_ns;    /* mean gap over the window: the paced spacing */
 		bool burst;              /* burst mode: presents paced out, frames chosen by the paced times */
@@ -427,9 +452,14 @@ struct game_capture {
 
 	/* frame-locked capture: Phase 1 debug log state (see flog_tick) */
 	struct {
-		FILE *file;
+		struct flog_writer *writer; /* set while a log is open (see flog_writer) */
+		struct dstr row;            /* scratch for one row, video thread only */
 		char *path;
 		obs_weak_output_t *output;
+		/* the recording's next file after a split (file_changed signal,
+		 * from the output's thread) */
+		pthread_mutex_t split_mutex;
+		char *split_rec;
 		uint64_t presents_read;
 		uint64_t last_counter;
 		uint64_t lost;
@@ -602,6 +632,9 @@ static void lock_reset(struct game_capture *gc, const char *why)
 	gc->lock.jitter_n = 0;
 	gc->lock.fresh = true;
 	gc->lock.carried = false;
+	/* (the credit belongs to the window that is gone: taking it back from
+	 * the new one would wrap the skew) */
+	gc->lock.last_miss = 0;
 	if (why && gc->config.frame_log && !gc->lock.wander)
 		info("frame lock: refit (%s)", why); /* (Phase 7: not while the rate wanders: one every few seconds) */
 }
@@ -790,6 +823,41 @@ static uint32_t lock_burst_runs(const struct game_capture *gc)
 	return runs;
 }
 
+/* the size of the bursts in the window (see LOCK_BURST_STALL's neighbour
+ * comment): sets burst_factor and burst_run_max; kept while the window holds
+ * no whole burst */
+static void lock_burst_measure(struct game_capture *gc)
+{
+	const uint32_t first = gc->lock.burst_n == LOCK_BURST_WIN ? gc->lock.burst_head : 0;
+	uint32_t len[LOCK_BURST_WIN / 2 + 1];
+	uint32_t n = 0, run = 0, j, k;
+	bool open = false; /* a long gap came before the run being counted */
+
+	for (j = 0; j < gc->lock.burst_n; j++) {
+		if (gc->lock.burst_short[(first + j) % LOCK_BURST_WIN]) {
+			run++;
+			continue;
+		}
+		if (open && run && n < LOCK_BURST_WIN / 2 + 1) {
+			for (k = n++; k > 0 && len[k - 1] > run; k--)
+				len[k] = len[k - 1];
+			len[k] = run;
+		}
+		open = true;
+		run = 0;
+	}
+	if (n) {
+		gc->lock.burst_factor = len[n / 2] + 1;
+		gc->lock.burst_run_max = len[n - 1];
+	} else if (!gc->lock.burst_factor) {
+		/* no whole burst seen yet: short gaps per run */
+		const uint32_t runs = lock_burst_runs(gc);
+
+		gc->lock.burst_factor = runs ? 1 + (gc->lock.burst_short_n + runs / 2) / runs : 2;
+		gc->lock.burst_run_max = gc->lock.burst_factor - 1;
+	}
+}
+
 /* Phase 8 frame-generation bursts: see LOCK_BURST_*.  Returns the paced time
  * of the present; the window and the mode are kept over refits (they describe
  * the stream, not the fit) and cleared by lock_reopen (a new hook). */
@@ -801,18 +869,25 @@ static uint64_t lock_pace(struct game_capture *gc, uint64_t time_ns)
 		/* (a present stamped no later than the one before: inside a burst) */
 		const uint64_t gap = time_ns > gc->lock.burst_raw_last_ns ? time_ns - gc->lock.burst_raw_last_ns : 0;
 		const uint32_t i = gc->lock.burst_head;
+		uint64_t gap_in = gap;
 		double mean;
 		bool is_short;
 
 		if (gc->lock.burst_n == LOCK_BURST_WIN) {
+			/* (see LOCK_BURST_STALL; the short test and the place in the
+			 * burst below keep the real gap) */
+			const double lim = LOCK_BURST_STALL * (double)gc->lock.burst_sum / (double)LOCK_BURST_WIN;
+
+			if ((double)gap > lim)
+				gap_in = (uint64_t)lim;
 			gc->lock.burst_sum -= gc->lock.burst_gaps[i];
 			if (gc->lock.burst_short[i])
 				gc->lock.burst_short_n--;
 		} else {
 			gc->lock.burst_n++;
 		}
-		gc->lock.burst_gaps[i] = gap;
-		gc->lock.burst_sum += gap;
+		gc->lock.burst_gaps[i] = gap_in;
+		gc->lock.burst_sum += gap_in;
 		mean = (double)gc->lock.burst_sum / (double)gc->lock.burst_n;
 		is_short = (double)gap < LOCK_BURST_GAP * mean && (double)gap < LOCK_BURST_GAP_MAX_NS;
 		gc->lock.burst_short[i] = is_short;
@@ -840,9 +915,13 @@ static uint64_t lock_pace(struct game_capture *gc, uint64_t time_ns)
 				     mean / 1000000.0, gc->lock.burst_short_n, LOCK_BURST_WIN);
 			} else if (gc->lock.burst && gc->lock.burst_short_n <= LOCK_BURST_EXIT) {
 				gc->lock.burst = false;
+				gc->lock.burst_factor = 0;
+				gc->lock.burst_run_max = 0;
 				info("frame lock: frame-generation bursts ended (presents %.2f ms apart on average)",
 				     mean / 1000000.0);
 			}
+			if (gc->lock.burst)
+				lock_burst_measure(gc);
 		}
 	}
 	if (time_ns > gc->lock.burst_raw_last_ns)
@@ -850,8 +929,9 @@ static uint64_t lock_pace(struct game_capture *gc, uint64_t time_ns)
 
 	if (gc->lock.burst) {
 		const uint64_t step = (uint64_t)gc->lock.burst_step_ns;
-		const uint64_t cap = time_ns + (uint64_t)(((double)gc->lock.burst_pos + LOCK_BURST_SLACK) *
-							  gc->lock.burst_step_ns);
+		const uint32_t pos = gc->lock.burst_pos < gc->lock.burst_run_max ? gc->lock.burst_pos
+										   : gc->lock.burst_run_max;
+		const uint64_t cap = time_ns + (uint64_t)(((double)pos + LOCK_BURST_SLACK) * gc->lock.burst_step_ns);
 
 		if (gc->lock.burst_paced_last_ns && gc->lock.burst_paced_last_ns + step > paced)
 			paced = gc->lock.burst_paced_last_ns + step;
@@ -943,8 +1023,10 @@ static bool lock_wandering(struct game_capture *gc, uint64_t now_ns)
 	if (!gc->lock.wander) {
 		const uint32_t n = gc->lock.wander_n;
 
+		/* (signed: the shifts are stamped with present times and with tick
+		 * times, which are not in one order) */
 		if (n >= LOCK_WANDER_N &&
-		    gc->lock.wander_times[n - 1] - gc->lock.wander_times[0] >= LOCK_WANDER_SPAN_NS) {
+		    (int64_t)(gc->lock.wander_times[n - 1] - gc->lock.wander_times[0]) >= (int64_t)LOCK_WANDER_SPAN_NS) {
 			double lo = gc->lock.wander_periods[0], hi = lo;
 
 			for (uint32_t i = 1; i < n; i++) {
@@ -959,7 +1041,7 @@ static bool lock_wandering(struct game_capture *gc, uint64_t now_ns)
 				info("frame lock: the game's rate wanders (%" PRIu32
 				     " clock shifts in %.1f s, period %.2f-%.2f ms); cadence off, frames chosen by their "
 				     "present times",
-				     n, (double)(gc->lock.wander_times[n - 1] - gc->lock.wander_times[0]) / 1e9,
+				     n, (double)(int64_t)(gc->lock.wander_times[n - 1] - gc->lock.wander_times[0]) / 1e9,
 				     lo / 1000000.0, hi / 1000000.0);
 			}
 		}
@@ -968,7 +1050,7 @@ static bool lock_wandering(struct game_capture *gc, uint64_t now_ns)
 		gc->lock.wander_n = 0;
 		info("frame lock: the game's rate is steady again (%.0f s without a clock shift, %.2f fps); back to "
 		     "the fitted clock",
-		     LOCK_WANDER_CALM_NS / 1e9, 1e9 / gc->lock.period_ns);
+		     LOCK_WANDER_CALM_NS / 1e9, gc->lock.period_ns > 0.0 ? 1e9 / gc->lock.period_ns : 0.0);
 	}
 	return gc->lock.wander;
 }
@@ -1031,7 +1113,9 @@ static uint64_t lock_add(struct game_capture *gc, uint64_t counter, uint64_t tim
 			lock_window_add(gc, counter, v, time_ns);
 			return v;
 		}
-		if (gc->lock.last_miss && (double)gap < 0.5 * gc->lock.period_ns && gc->lock.n) {
+		if (gc->lock.last_miss && (double)gap < 0.5 * gc->lock.period_ns && gc->lock.n &&
+		    gc->lock.skew >= gc->lock.last_miss && gc->lock.misses >= gc->lock.last_miss &&
+		    gc->lock.counters[(gc->lock.head + LOCK_FIT_N - 1) % LOCK_FIT_N] >= gc->lock.last_miss) {
 			/* the frame credited with skipped slots is followed by a
 			 * catch-up frame: it was late, not a skip; take it back */
 			const uint32_t last = (gc->lock.head + LOCK_FIT_N - 1) % LOCK_FIT_N;
@@ -1222,25 +1306,68 @@ static void lock_fit(struct game_capture *gc)
 	}
 }
 
-/* the buffer delay this tick.  Phase 6: the ring holds ring - 2 safe frames
+/* the frames the ring must hold besides the ones the delay spans: RING_MARGIN
+ * (the newest frame, one of margin, the slot the hook writes next and the slot
+ * OBS shows), and in burst mode the burst itself and the pacer's lead: a burst
+ * is in the ring from its present on, its frames are due up to factor - 1 +
+ * LOCK_BURST_SLACK paced intervals later (lock_pace), and the tick falls
+ * between two paced times, so the frame due right after a burst arrived is
+ * that many slots older than the delay alone says */
+static inline uint32_t ring_margin_now(const struct game_capture *gc)
+{
+	uint32_t margin = RING_MARGIN;
+
+	if (gc->lock.burst)
+		margin += (gc->lock.burst_factor ? gc->lock.burst_factor : 2) + (uint32_t)ceil(LOCK_BURST_SLACK);
+	return margin;
+}
+
+/* the period the delay and the ring are sized by: the fitted one, or the
+ * pacer's step while a generated stream has no fit yet (0: neither) */
+static inline double lock_period_now(const struct game_capture *gc)
+{
+	if (gc->lock.period_ns > 0.0)
+		return gc->lock.period_ns;
+	return gc->lock.burst && gc->lock.burst_step_ns > 0.0 ? gc->lock.burst_step_ns : 0.0;
+}
+
+/* the rates the ring is sized for (ring_grow_check): up to RING_GROW_MAX_RATE x
+ * the output rate, and a generated stream at any rate.  A game faster than
+ * that (a menu at hundreds of frames per second) has its delay shortened to
+ * what the ring holds; the oldest safe frame is then often the one due, and a
+ * tick a millisecond late finds it gone, which costs nothing there */
+#define RING_GROW_MAX_RATE 4.0
+static inline bool ring_rate_in_reach(const struct game_capture *gc)
+{
+	return gc->lock.burst ||
+	       lock_period_now(gc) * RING_GROW_MAX_RATE >= (double)obs_get_frame_interval_ns() * 0.95;
+}
+
+/* the buffer delay this tick.  Phase 6: the ring holds ring - 3 safe frames
  * (ring_tick), one of which is the margin; at a high game rate the delay would
  * reach past them, so it is shortened to what the ring holds (the video is
- * then that much less delayed for this game) */
+ * then that much less delayed for this game).  In burst mode the burst and
+ * the pacer's lead take slots too (ring_margin_now): up to 33.0.1-41 they were
+ * left out here, and until the ring had grown (the first seconds of a hook
+ * with frame generation) the frame due was older than the ring held and every
+ * second frame was recorded twice. */
 static uint64_t lock_delay(struct game_capture *gc)
 {
 	uint64_t delay_ns = (uint64_t)gc->config.buffer_delay * obs_get_frame_interval_ns();
+	const double period_ns = lock_period_now(gc);
+	const uint32_t margin = ring_margin_now(gc);
 
-	if (gc->ring.size >= RING_MARGIN) {
-		const double fit = (double)(gc->ring.size - RING_MARGIN) * gc->lock.period_ns;
+	if (gc->ring.size >= RING_MARGIN && period_ns > 0.0) {
+		const double fit = gc->ring.size > margin ? (double)(gc->ring.size - margin) * period_ns : 0.0;
 		if ((double)delay_ns > fit) {
-			const bool within_slack = (double)delay_ns <= fit + RING_FIT_SLACK * gc->lock.period_ns;
+			const bool within_slack = (double)delay_ns <= fit + RING_FIT_SLACK * period_ns;
 
 			delay_ns = (uint64_t)fit;
 			if (!within_slack && !gc->lock.ring_short_logged) {
 				gc->lock.ring_short_logged = true;
 				info("frame lock: the ring of %" PRIu32 " cannot hold the buffer delay at %.1f fps; video "
 				     "delay %.1f ms instead of %.1f ms for this game (the ring grows if the rate holds; else raise the ring limit)",
-				     gc->ring.size, 1e9 / gc->lock.period_ns, fit / 1000000.0,
+				     gc->ring.size, 1e9 / period_ns, fit / 1000000.0,
 				     (double)gc->config.buffer_delay * obs_get_frame_interval_ns() / 1000000.0);
 			}
 		}
@@ -1260,34 +1387,48 @@ static uint64_t lock_select_raw(struct game_capture *gc, uint64_t tick_ns, uint6
 	const uint64_t target = tick_ns - delay_ns;
 	const bool was_active = gc->lock.active;
 	const uint64_t prev_c = was_active ? gc->lock.shown : gc->ring.shown_counter;
+	const double period_ns = lock_period_now(gc);
 	uint64_t c, time_ns = 0;
+	bool found = false;
 
 	gc->lock.starved_now = false;
+	gc->lock.lagged_now = false;
 
 	/* the newest present at or before the target; the log holds the last
 	 * PRESENT_LOG_SIZE presents, far more than the ring */
 	for (c = newest; c > oldest; c--) {
 		const volatile struct present_record *rec = &shtex->present_log[(c - 1) % PRESENT_LOG_SIZE];
+		const uint64_t rec_ns = rec->time_ns;
 
-		if (rec->counter == c && lock_paced_time(gc, c, rec->time_ns) <= target)
+		if (rec->counter == c && lock_paced_time(gc, c, rec_ns) <= target) {
+			found = true;
 			break;
+		}
 	}
 	{
 		const volatile struct present_record *rec = &shtex->present_log[(c - 1) % PRESENT_LOG_SIZE];
+		const uint64_t rec_ns = rec->time_ns;
 
 		if (rec->counter == c)
-			time_ns = lock_paced_time(gc, c, rec->time_ns);
+			time_ns = lock_paced_time(gc, c, rec_ns);
 	}
-	if (c == newest && time_ns && target - time_ns > (uint64_t)gc->lock.period_ns) {
+	if (c == newest && time_ns && target > time_ns && period_ns > 0.0 &&
+	    target - time_ns > (uint64_t)period_ns) {
 		/* the frame due is not presented yet: the game stalled */
 		gc->lock.starved++;
 		gc->lock.starved_now = true;
 	}
 	if (c < prev_c && prev_c <= newest)
 		c = prev_c; /* (prev_c > newest: the counters restarted) */
-	if (c < oldest && c != prev_c) {
-		c = oldest;
+	if (!found && oldest > 1 && time_ns > target && c != prev_c && ring_rate_in_reach(gc)) {
+		/* the search stopped at the oldest frame that is safe to show
+		 * and even that one is not due yet: the frame due is older than
+		 * the ring holds (the ring is too small for this stream, or the
+		 * tick ran late).  The oldest safe frame is shown.  (Up to
+		 * 33.0.1-41 this case was not counted here.  Not counted for a
+		 * game beyond the rates the ring is sized for.) */
 		gc->lock.lagged++;
+		gc->lock.lagged_now = true;
 	}
 	if (prev_c) {
 		if (c == prev_c)
@@ -1326,6 +1467,7 @@ static uint64_t lock_select(struct game_capture *gc, uint64_t tick_ns, uint64_t 
 	uint64_t v, c;
 
 	gc->lock.starved_now = false;
+	gc->lock.lagged_now = false;
 
 	if (!was_active) {
 		/* first choice on this clock: the frame due at the target time, but
@@ -1370,6 +1512,7 @@ static uint64_t lock_select(struct game_capture *gc, uint64_t tick_ns, uint64_t 
 		 * frame on screen is safe, its slot is read_slot */
 		v = v_oldest;
 		gc->lock.lagged++;
+		gc->lock.lagged_now = true;
 	}
 
 	if (v == prev) {
@@ -1516,6 +1659,8 @@ static bool ring_open(struct game_capture *gc, gs_texture_t *slot0)
 	gc->ring.shown_slot = 0;
 	gc->shtex_data->read_slot = 0;
 	lock_reopen(gc);
+	gc->ring_lag_n = gc->ring_lag_ticks = 0;
+	gc->ring_lag_short = false;
 	info("frame ring: %u slots of %" PRIu32 "x%" PRIu32 " (limit %" PRIu32 "); buffering %s, delay %" PRIu32
 	     " frame%s",
 	     n, gc->cx, gc->cy, gc->config.frame_ring, gc->config.buffering ? "on" : "off", gc->config.buffer_delay,
@@ -1534,7 +1679,8 @@ static bool ring_open(struct game_capture *gc, gs_texture_t *slot0)
  * burst at once (Phase 8: about 4 x the factor, 24 for 6x; and the frames the
  * delay spans plus the burst and the pacer's lead, 9 for 2x of 30 fps).  The need has to
  * hold for RING_GROW_SUSTAIN_NS (a loading screen running fast for a moment
- * does not count), the rate term stops at RING_GROW_MAX_RATE x the output rate
+ * does not count; RING_GROW_SUSTAIN_BURST_NS in burst mode, where the frames
+ * are doubled until the ring has grown), the rate term stops at RING_GROW_MAX_RATE x the output rate
  * except for frame-generation bursts (faster is a menu clock, where lock_delay
  * shortens the delay instead), the
  * "Frame ring limit" setting caps it, and the ring never shrinks within a
@@ -1543,8 +1689,17 @@ static bool ring_open(struct game_capture *gc, gs_texture_t *slot0)
  * path a swap chain rebuild takes, so the capture restarts once ("hooked"
  * again) and the lock carries its period over (lock_reopen). */
 #define RING_GROW_SUSTAIN_NS 2000000000ULL
+#define RING_GROW_SUSTAIN_BURST_NS 500000000ULL /* burst mode has already seen 24 gaps of evidence */
 #define RING_GROW_MIN_NS 5000000000ULL
-#define RING_GROW_MAX_RATE 4.0
+/* Lagged ticks (the frame due was older than the ring held; lock_select,
+ * lock_select_raw) are evidence the rules above cannot give: RING_LAG_TICKS of
+ * them in RING_LAG_BLOCK ticks grow the ring by one slot, RING_LAG_EXTRA_MAX
+ * times per hook at most (a tick that runs late lags too, and no ring cures an
+ * overloaded video thread), with a warning in the log; the same warning, once,
+ * when the ring cannot grow any more. */
+#define RING_LAG_BLOCK 120
+#define RING_LAG_TICKS 24
+#define RING_LAG_EXTRA_MAX 4
 
 static inline uint32_t ring_start_size(const struct game_capture *gc)
 {
@@ -1555,14 +1710,32 @@ static inline uint32_t ring_start_size(const struct game_capture *gc)
 	return least < gc->config.frame_ring ? least : gc->config.frame_ring;
 }
 
+/* once per tick that chose a frame by the lock */
+static void ring_lag_count(struct game_capture *gc)
+{
+	gc->ring_lag_n++;
+	if (gc->lock.lagged_now && ring_rate_in_reach(gc))
+		gc->ring_lag_ticks++;
+	if (gc->ring_lag_n >= RING_LAG_BLOCK) {
+		gc->ring_lag_short = gc->ring_lag_ticks >= RING_LAG_TICKS;
+		gc->ring_lag_last = gc->ring_lag_ticks;
+		gc->ring_lag_n = 0;
+		gc->ring_lag_ticks = 0;
+	}
+}
+
 static void ring_grow_check(struct game_capture *gc)
 {
 	uint32_t cap = gc->config.frame_ring;
 	const uint64_t now = os_gettime_ns();
 	const double interval = (double)obs_get_frame_interval_ns();
+	const double period_ns = lock_period_now(gc);
+	const bool lag = gc->ring_lag_short;
+	bool lag_grow = false;
 	uint32_t needed = 0;
 	const char *why = "";
 
+	gc->ring_lag_short = false;
 	if (!gc->config.buffering || !gc->global_hook_info) {
 		return;
 	}
@@ -1570,42 +1743,62 @@ static void ring_grow_check(struct game_capture *gc)
 	if (gc->global_hook_info->frame_ring_cap && gc->global_hook_info->frame_ring_cap < cap) {
 		cap = gc->global_hook_info->frame_ring_cap;
 	}
-	if (gc->ring.size >= cap || !gc->lock.ready || gc->lock.fresh) {
+	if (gc->ring.size >= cap || !gc->lock.ready || gc->lock.fresh || period_ns <= 0.0) {
+		if (lag && gc->ring.size >= cap && !gc->ring_lag_logged) {
+			gc->ring_lag_logged = true;
+			warn("frame ring: on %" PRIu32 " of the last %d ticks the frame due was older than the ring of %" PRIu32
+			     " holds, and the ring is at its limit (%" PRIu32 "): frames are repeated and skipped; "
+			     "raise the \"Frame ring limit\" or lower the buffer delay",
+			     gc->ring_lag_last, RING_LAG_BLOCK, gc->ring.size, cap);
+		}
 		return;
 	}
 	if (gc->ring_grow_ns && now - gc->ring_grow_ns < RING_GROW_MIN_NS)
 		return; /* the last request is still being carried out */
+	/* burst mode with a window in transition (a pause, a menu coming up):
+	 * what it says about the bursts is not evidence either way */
+	if (gc->lock.burst && gc->lock.burst_short_n < LOCK_BURST_ENTER && !lag)
+		return;
 
-	if (gc->lock.burst || gc->lock.period_ns * RING_GROW_MAX_RATE >= interval * 0.95) {
-		/* frames the delay spans at this rate plus RING_MARGIN (the newest
-		 * frame, one of margin, the slot the hook writes next and the slot
-		 * OBS shows; lock_delay).  In burst
+	if (ring_rate_in_reach(gc)) {
+		/* frames the delay spans at this rate plus the margin
+		 * (ring_margin_now, as lock_delay counts).  In burst
 		 * mode the period is the paced one (Phase 8: the generated frames
 		 * spread evenly over the render interval) and every one of those
 		 * presents takes a slot, so the rate counts however high it is:
-		 * 6x frame generation at 84 fps = 504 presents/s = 17 + 4 slots */
+		 * 6x frame generation at 84 fps = 504 presents/s = 17 + 4 + 7
+		 * slots, 2x at 60 presents/s = 2 + 4 + 3 (33.0.1-39 left the
+		 * burst out and 2x got 8 slots where the frame due could be the
+		 * 7th back; ring_tick allows ring - 3) */
 		const double delay_ns = (double)gc->config.buffer_delay * interval;
-		const double frames = delay_ns / gc->lock.period_ns - RING_FIT_SLACK;
+		const double frames = delay_ns / period_ns - RING_FIT_SLACK;
 
-		needed = (uint32_t)ceil(frames > 0.0 ? frames : 0.0) + RING_MARGIN;
+		needed = (uint32_t)ceil(frames > 0.0 ? frames : 0.0) + ring_margin_now(gc);
 		why = gc->lock.burst ? "frame-generation bursts" : "present rate";
 	}
 	if (gc->lock.burst) {
-		/* presents per burst = gaps in the window over runs of short gaps */
-		const uint32_t runs = lock_burst_runs(gc);
-		const uint32_t factor = runs ? (LOCK_BURST_WIN + runs / 2) / runs : 1;
+		/* and never below 4 x the factor (Phase 8's rule).  The factor is
+		 * the median burst of the window (lock_burst_measure); up to
+		 * 33.0.1-41 it was the window over its runs of short gaps, which
+		 * read 24 off a window with a single run (a pause in a transition)
+		 * and asked for the whole limit */
+		const uint32_t factor = gc->lock.burst_factor ? gc->lock.burst_factor : 2;
 
-		/* a burst is in the ring from its present on, its frames are due
-		 * up to factor - 1 + LOCK_BURST_SLACK paced intervals later
-		 * (lock_pace), and the tick falls between two paced times: the
-		 * frame due right after a burst arrived is that many slots older
-		 * than the delay alone says (33.0.1-39 left them out and 2x
-		 * generation at 60 presents/s got 8 slots where the frame due
-		 * could be the 7th back; ring_tick allows ring - 3) */
-		needed += factor + (uint32_t)ceil(LOCK_BURST_SLACK);
-		/* and never below 4 x the factor (Phase 8's rule) */
 		if (4 * factor > needed)
 			needed = 4 * factor;
+	}
+	if (lag && needed <= gc->ring.size) {
+		if (gc->ring_lag_extra < RING_LAG_EXTRA_MAX) {
+			needed = gc->ring.size + 1;
+			lag_grow = true;
+			why = "frames due were older than the ring held";
+		} else if (!gc->ring_lag_logged) {
+			gc->ring_lag_logged = true;
+			warn("frame ring: on %" PRIu32 " of the last %d ticks the frame due was older than the ring of %" PRIu32
+			     " holds, after %d extra slots: OBS's video ticks run late (see \"rendering lag\" at the "
+			     "end of this log); frames are repeated and skipped",
+			     gc->ring_lag_last, RING_LAG_BLOCK, gc->ring.size, RING_LAG_EXTRA_MAX);
+		}
 	}
 	if (needed > cap)
 		needed = cap;
@@ -1613,20 +1806,36 @@ static void ring_grow_check(struct game_capture *gc)
 		gc->ring_need_ns = 0;
 		return;
 	}
-	if (!gc->ring_need_ns) {
-		gc->ring_need_ns = now;
-		return;
+	if (!lag_grow) {
+		/* the need has to hold, and the ring grows to the smallest need
+		 * seen while it did (one odd window does not set the size) */
+		if (!gc->ring_need_ns) {
+			gc->ring_need_ns = now;
+			gc->ring_need_min = needed;
+			return;
+		}
+		if (needed < gc->ring_need_min)
+			gc->ring_need_min = needed;
+		if (now - gc->ring_need_ns < (gc->lock.burst ? RING_GROW_SUSTAIN_BURST_NS : RING_GROW_SUSTAIN_NS))
+			return;
+		needed = gc->ring_need_min;
+	} else {
+		gc->ring_lag_extra++;
 	}
-	if (now - gc->ring_need_ns < RING_GROW_SUSTAIN_NS)
-		return;
 
 	gc->ring_need_ns = 0;
 	gc->ring_grow_ns = now;
 	gc->ring_wanted = needed;
 	gc->global_hook_info->frame_ring_size = needed;
-	info("frame ring: %" PRIu32 " slots are too few for this game (%s, %.1f presents/s); growing to %" PRIu32
-	     " (limit %" PRIu32 "), the capture restarts once",
-	     gc->ring.size, why, 1e9 / gc->lock.period_ns, needed, cap);
+	if (lag_grow)
+		warn("frame ring: on %" PRIu32 " of the last %d ticks the frame due was older than the ring of %" PRIu32
+		     " holds (frames repeated and skipped); growing to %" PRIu32 " (limit %" PRIu32
+		     "), the capture restarts once",
+		     gc->ring_lag_last, RING_LAG_BLOCK, gc->ring.size, needed, cap);
+	else
+		info("frame ring: %" PRIu32 " slots are too few for this game (%s, %.1f presents/s); growing to %" PRIu32
+		     " (limit %" PRIu32 "), the capture restarts once",
+		     gc->ring.size, why, 1e9 / period_ns, needed, cap);
 }
 
 /* Frame-locked capture, Phase 5/6: game-clock output with a cadence.
@@ -1715,7 +1924,8 @@ static bool cadence_choose(double r, uint32_t max_n, uint32_t *out_m, uint32_t *
 			if (cadence_gcd(m, n) != 1)
 				continue;
 			e = ((double)m / (double)n) / r - 1.0;
-			if (fabs(e) <= (n == 1 ? CADENCE_KEEP : m == 1 ? CADENCE_EVEN : CADENCE_FINE)) {
+			if (fabs(e) <=
+			    (n == 1 ? CADENCE_KEEP : m == 1 && n <= CADENCE_EVEN_MAX_N ? CADENCE_EVEN : CADENCE_FINE)) {
 				*out_m = m;
 				*out_n = n;
 				*out_e = e;
@@ -1763,7 +1973,7 @@ static bool cadence_choose(double r, uint32_t max_n, uint32_t *out_m, uint32_t *
 static inline double cadence_keep(uint32_t m, uint32_t n, double r)
 {
 	if (r < 1.0 && !(m == 1 && n == 1))
-		return m == 1 ? CADENCE_EVEN_KEEP : CADENCE_FINE_KEEP;
+		return m == 1 && n <= CADENCE_EVEN_MAX_N ? CADENCE_EVEN_KEEP : CADENCE_FINE_KEEP;
 	return CADENCE_KEEP;
 }
 
@@ -1808,14 +2018,17 @@ static void game_clock_tick(struct game_capture *gc, bool repeat)
 			 * the ticks run nominally until the fit spans a second */
 		} else if (m) {
 			e = ((double)m / (double)n) / r - 1.0;
-			if (fabs(e) > cadence_keep(m, n, r)) {
+			if (fabs(e) > cadence_keep(m, n, r) || n > max_n) {
 				/* outside the keep band the cadence is re-chosen after
 				 * CADENCE_CHANGE_NS (a rate wobbling about a boundary does
 				 * not hop); beyond CADENCE_MAX_E the tick rate is already
-				 * further off than the audio can follow: at once */
+				 * further off than the audio can follow: at once.  At once
+				 * too when burst mode began under a longer cycle than a
+				 * generated stream may have (40/39 kept from before). */
 				if (!gc->lock.cad_out_ns)
 					gc->lock.cad_out_ns = now;
-				if (fabs(e) > CADENCE_MAX_E || now - gc->lock.cad_out_ns >= CADENCE_CHANGE_NS) {
+				if (n > max_n || fabs(e) > CADENCE_MAX_E ||
+				    now - gc->lock.cad_out_ns >= CADENCE_CHANGE_NS) {
 					uint32_t m2, n2;
 					double e2;
 
@@ -1965,9 +2178,12 @@ static void ring_tick(struct game_capture *gc)
 {
 	volatile struct shtex_data *shtex = gc->shtex_data;
 	const volatile struct present_record *rec;
-	uint64_t count, read;
+	uint64_t count, read, rec_counter, rec_time_ns;
+	uint32_t rec_slot;
 
-	if (!gc->ring.size || !gc->capturing || !shtex)
+	/* (memory capture: gc->shtex_data is a union with the pixel block's
+	 * header, there is no present log behind it) */
+	if (!gc->ring.size || !gc->capturing || gc->memory_capture || !shtex)
 		return;
 
 	count = shtex->present_count;
@@ -1987,8 +2203,8 @@ static void ring_tick(struct game_capture *gc)
 	/* Phase 3: feed the new records to the smoothed clock (Phase 6: and
 	 * remember the slot each one got, for the choice and the frame log) */
 	for (uint64_t i = read; i < count; i++) {
-		const uint64_t counter = shtex->present_log[i % PRESENT_LOG_SIZE].counter;
 		const uint64_t time_ns = shtex->present_log[i % PRESENT_LOG_SIZE].time_ns;
+		const uint64_t counter = shtex->present_log[i % PRESENT_LOG_SIZE].counter;
 
 		if (counter != i + 1)
 			continue; /* overwritten by a newer present while this tick was late (counted in lost) */
@@ -2039,10 +2255,12 @@ static void ring_tick(struct game_capture *gc)
 				gc->lock.wander_ticks++;
 			else
 				gc->lock.burst_ticks++;
+			ring_lag_count(gc);
 		} else if (gc->config.buffering && gc->lock.ready) {
 			/* Phase 3 choice: the frame the game's timeline puts at this
 			 * tick, delay frames back */
 			c = lock_select(gc, obs_get_video_frame_time(), count, oldest);
+			ring_lag_count(gc);
 		} else {
 			if (gc->config.buffering && gc->ring.shown_counter && gc->ring.shown_counter < count) {
 				/* Phase 4: the clock is not trusted yet (start of capture,
@@ -2066,28 +2284,47 @@ static void ring_tick(struct game_capture *gc)
 			return;
 		}
 		rec = &shtex->present_log[(c - 1) % PRESENT_LOG_SIZE];
-		if (rec->counter != c) {
+		/* one read of each field, so the slot shown, the texture and the
+		 * read_slot the hook steps over are the same one whatever the
+		 * hook writes meanwhile (it reuses this entry 256 presents later) */
+		rec_time_ns = rec->time_ns;
+		rec_slot = rec->slot;
+		rec_counter = rec->counter;
+		if (rec_counter != c) {
 			/* overwritten: show the newest frame, and tell the lock so
 			 * its next step starts from what is on screen */
 			rec = &shtex->present_log[(count - 1) % PRESENT_LOG_SIZE];
-			if (gc->lock.active && rec->counter) {
-				gc->lock.shown = rec->counter;
-				gc->lock.shown_v = lock_v_of(gc, rec->counter);
+			rec_time_ns = rec->time_ns;
+			rec_slot = rec->slot;
+			rec_counter = rec->counter;
+			if (rec_counter != count) {
+				/* that one too: nothing to switch to this tick */
+				game_clock_tick(gc, true);
+				return;
+			}
+			if (gc->lock.active) {
+				const uint64_t v = lock_v_of(gc, rec_counter);
+
+				/* (the place on the timeline stays where it was: pos is
+				 * measured from the frame shown) */
+				gc->lock.pos -= (double)(int64_t)(v - gc->lock.shown_v);
+				gc->lock.shown = rec_counter;
+				gc->lock.shown_v = v;
 			}
 		}
 	}
 
-	if (rec->counter == gc->ring.shown_counter) {
+	if (rec_counter == gc->ring.shown_counter) {
 		/* same frame as last tick: nothing to switch */
 		game_clock_tick(gc, true);
 		return;
 	}
-	if (rec->slot < gc->ring.size) {
-		gc->ring.shown_slot = rec->slot;
-		gc->ring.shown_counter = rec->counter;
-		gc->ring.shown_time_ns = rec->time_ns;
-		gc->texture = gc->ring.textures[rec->slot];
-		shtex->read_slot = rec->slot;
+	if (rec_slot < gc->ring.size) {
+		gc->ring.shown_slot = rec_slot;
+		gc->ring.shown_counter = rec_counter;
+		gc->ring.shown_time_ns = rec_time_ns;
+		gc->texture = gc->ring.textures[rec_slot];
+		shtex->read_slot = rec_slot;
 	}
 	game_clock_tick(gc, false);
 }
@@ -2106,9 +2343,197 @@ static void ring_tick(struct game_capture *gc)
  *                 previous tick (1 = one new game frame, 0 = repeat, 2+ = skip).
  * All *_ns values are os_gettime_ns() nanoseconds, the clock libobs uses for
  * obs_get_video_frame_time(); the hook stamps frames with the same clock.
- * Diagnostics only: nothing here changes what is captured or drawn. */
+ * Diagnostics only: nothing here changes what is captured or drawn.
+ *
+ * The rows are written by a thread of their own (flog_writer): flog_tick runs
+ * on the video thread and only appends to a queue in memory.  Up to 33.0.1-41
+ * it wrote with fprintf, and each time the 64 KiB stream buffer went to a
+ * drive that had stopped taking data the tick came 140 to 530 ms late (an
+ * external SSD, 2026-11-13).  The queue holds FLOG_QUEUE_MAX bytes
+ * (minutes of rows); past that rows are dropped and counted, and a comment
+ * line in the file marks the place. */
 
 #define FLOG_CHECK_TICKS 15
+#define FLOG_QUEUE_MAX (8u * 1024u * 1024u)
+
+struct flog_writer {
+	FILE *file;
+	pthread_t thread;
+	pthread_mutex_t mutex; /* queue, dropped, stop: never held during a write */
+	os_event_t *event;
+	struct dstr queue;
+	uint64_t dropped;       /* rows dropped since the last row that went in */
+	uint64_t dropped_total;
+	bool stop;
+	volatile bool failed;
+	volatile bool done;
+	struct flog_writer *next;
+};
+
+/* writers that were told to stop: closing a log must not wait for the drive
+ * on the video thread, so the thread finishes the file on its own and is
+ * joined later (at the next open, or when the module unloads) */
+static pthread_mutex_t flog_retired_mutex = PTHREAD_MUTEX_INITIALIZER;
+static struct flog_writer *flog_retired = NULL;
+
+static void *flog_writer_thread(void *param)
+{
+	struct flog_writer *w = param;
+	struct dstr out = {0};
+
+	os_set_thread_name("win-capture: frame log");
+
+	for (;;) {
+		struct dstr tmp;
+		bool stop;
+
+		os_event_wait(w->event);
+
+		pthread_mutex_lock(&w->mutex);
+		tmp = w->queue;
+		w->queue = out;
+		out = tmp;
+		stop = w->stop;
+		pthread_mutex_unlock(&w->mutex);
+
+		if (out.len && !os_atomic_load_bool(&w->failed)) {
+			if (fwrite(out.array, 1, out.len, w->file) != out.len) {
+				os_atomic_set_bool(&w->failed, true);
+				blog(LOG_WARNING, "[game-capture] frame log: writing failed (error %d: disk full or "
+						  "the drive is gone); the log ends here",
+				     errno);
+			}
+		}
+		out.len = 0;
+		if (out.array)
+			out.array[0] = 0;
+		if (stop)
+			break;
+	}
+
+	if (fclose(w->file) != 0 && !os_atomic_load_bool(&w->failed)) {
+		os_atomic_set_bool(&w->failed, true);
+		blog(LOG_WARNING, "[game-capture] frame log: closing the file failed (error %d); its last rows may "
+				  "be missing",
+		     errno);
+	}
+	w->file = NULL;
+	dstr_free(&out);
+	os_atomic_set_bool(&w->done, true);
+	return NULL;
+}
+
+static void flog_writer_free(struct flog_writer *w)
+{
+	pthread_join(w->thread, NULL);
+	os_event_destroy(w->event);
+	pthread_mutex_destroy(&w->mutex);
+	dstr_free(&w->queue);
+	bfree(w);
+}
+
+/* joins the stopped writers that are done (all of them with wait: module
+ * unload, where waiting for the drive is right) */
+void game_capture_flog_reap(bool wait)
+{
+	struct flog_writer *w, **prev;
+
+	pthread_mutex_lock(&flog_retired_mutex);
+	prev = &flog_retired;
+	while ((w = *prev) != NULL) {
+		if (wait || os_atomic_load_bool(&w->done)) {
+			*prev = w->next;
+			flog_writer_free(w);
+		} else {
+			prev = &w->next;
+		}
+	}
+	pthread_mutex_unlock(&flog_retired_mutex);
+}
+
+static struct flog_writer *flog_writer_start(FILE *file)
+{
+	struct flog_writer *w = bzalloc(sizeof(*w));
+
+	w->file = file;
+	if (pthread_mutex_init(&w->mutex, NULL) != 0) {
+		bfree(w);
+		return NULL;
+	}
+	if (os_event_init(&w->event, OS_EVENT_TYPE_AUTO) != 0) {
+		pthread_mutex_destroy(&w->mutex);
+		bfree(w);
+		return NULL;
+	}
+	if (pthread_create(&w->thread, NULL, flog_writer_thread, w) != 0) {
+		os_event_destroy(w->event);
+		pthread_mutex_destroy(&w->mutex);
+		bfree(w);
+		return NULL;
+	}
+	return w;
+}
+
+/* the last rows go out and the file closes on the writer's thread; returns
+ * the rows that were dropped over the log's life */
+static uint64_t flog_writer_stop(struct flog_writer *w)
+{
+	uint64_t dropped;
+
+	pthread_mutex_lock(&w->mutex);
+	w->stop = true;
+	dropped = w->dropped_total + w->dropped;
+	pthread_mutex_unlock(&w->mutex);
+	os_event_signal(w->event);
+
+	pthread_mutex_lock(&flog_retired_mutex);
+	w->next = flog_retired;
+	flog_retired = w;
+	pthread_mutex_unlock(&flog_retired_mutex);
+	return dropped;
+}
+
+#ifdef __GNUC__
+__attribute__((format(printf, 2, 3)))
+#endif
+static void flog_printf(struct game_capture *gc, const char *format, ...)
+{
+	struct flog_writer *w = gc->flog.writer;
+	va_list args;
+
+	va_start(args, format);
+	dstr_vprintf(&gc->flog.row, format, args);
+	va_end(args);
+	if (!gc->flog.row.len)
+		return;
+
+	pthread_mutex_lock(&w->mutex);
+	if (w->queue.len + gc->flog.row.len > FLOG_QUEUE_MAX) {
+		w->dropped++;
+	} else {
+		if (w->dropped) {
+			dstr_catf(&w->queue, "# %" PRIu64 " rows dropped here: the drive did not take the log\n",
+				  w->dropped);
+			w->dropped_total += w->dropped;
+			w->dropped = 0;
+		}
+		dstr_cat_dstr(&w->queue, &gc->flog.row);
+	}
+	pthread_mutex_unlock(&w->mutex);
+}
+
+static void flog_file_changed(void *data, calldata_t *cd)
+{
+	struct game_capture *gc = data;
+	const char *next = calldata_string(cd, "next_file");
+
+	if (!next || !*next)
+		return;
+	pthread_mutex_lock(&gc->flog.split_mutex);
+	bfree(gc->flog.split_rec);
+	gc->flog.split_rec = bstrdup(next);
+	pthread_mutex_unlock(&gc->flog.split_mutex);
+}
 
 static bool flog_find_recording(void *param, obs_output_t *output)
 {
@@ -2129,11 +2554,17 @@ static bool flog_find_recording(void *param, obs_output_t *output)
 
 static void flog_close(struct game_capture *gc, const char *reason)
 {
-	if (gc->flog.file) {
-		fprintf(gc->flog.file, "end,%" PRIu64 ",%" PRIu64 ",,,,,%s,,,,\n", obs_get_video_frame_time(),
-			os_gettime_ns(), reason);
-		fclose(gc->flog.file);
-		gc->flog.file = NULL;
+	if (gc->flog.writer) {
+		uint64_t dropped;
+
+		flog_printf(gc, "end,%" PRIu64 ",%" PRIu64 ",,,,,%s,,,,\n", obs_get_video_frame_time(),
+			    os_gettime_ns(), reason);
+		dropped = flog_writer_stop(gc->flog.writer);
+		gc->flog.writer = NULL;
+		if (dropped)
+			warn("frame log: %" PRIu64 " rows were dropped because the drive did not take them in time "
+			     "(marked in the file)",
+			     dropped);
 		info("frame log closed (%s): %s, %" PRIu64 " ticks, %" PRIu64 " lost log entries; frame lock: %" PRIu64
 		     " repeats, %" PRIu64 " skips, %" PRIu64 " starved, %" PRIu64 " lagged, %" PRIu64
 		     " refits, %" PRIu64 " re-anchors, %" PRIu64 " slots the game skipped, %" PRIu64
@@ -2148,9 +2579,20 @@ static void flog_close(struct game_capture *gc, const char *reason)
 	}
 
 	if (gc->flog.output) {
+		obs_output_t *output = obs_weak_output_get_output(gc->flog.output);
+
+		if (output) {
+			signal_handler_disconnect(obs_output_get_signal_handler(output), "file_changed",
+						  flog_file_changed, gc);
+			obs_output_release(output);
+		}
 		obs_weak_output_release(gc->flog.output);
 		gc->flog.output = NULL;
 	}
+	pthread_mutex_lock(&gc->flog.split_mutex);
+	bfree(gc->flog.split_rec);
+	gc->flog.split_rec = NULL;
+	pthread_mutex_unlock(&gc->flog.split_mutex);
 
 	bfree(gc->flog.path);
 	gc->flog.path = NULL;
@@ -2176,18 +2618,27 @@ static bool flog_list_active_output(void *param, obs_output_t *output)
 	return true;
 }
 
-static void flog_open(struct game_capture *gc, obs_weak_output_t *weak, obs_output_t *output)
+/* split_rec: the recording's new file after a split (else the output's path) */
+static void flog_open(struct game_capture *gc, obs_weak_output_t *weak, obs_output_t *output, const char *split_rec)
 {
 	const volatile struct shtex_data *shtex = gc->shtex_data;
 	struct obs_video_info ovi = {0};
-	obs_data_t *settings = obs_output_get_settings(output);
-	const char *id = obs_output_get_id(output);
 	struct dstr rec = {0};
 	struct dstr path = {0};
 	uint64_t count, latest;
+	FILE *file;
 
-	dstr_copy(&rec, obs_data_get_string(settings, strcmp(id, "ffmpeg_output") == 0 ? "url" : "path"));
-	obs_data_release(settings);
+	game_capture_flog_reap(false);
+
+	if (split_rec) {
+		dstr_copy(&rec, split_rec);
+	} else {
+		obs_data_t *settings = obs_output_get_settings(output);
+		const char *id = obs_output_get_id(output);
+
+		dstr_copy(&rec, obs_data_get_string(settings, strcmp(id, "ffmpeg_output") == 0 ? "url" : "path"));
+		obs_data_release(settings);
+	}
 
 	if (dstr_is_empty(&rec)) {
 		dstr_free(&rec);
@@ -2197,18 +2648,27 @@ static void flog_open(struct game_capture *gc, obs_weak_output_t *weak, obs_outp
 	dstr_copy_dstr(&path, &rec);
 	dstr_cat(&path, ".frames.csv");
 
-	gc->flog.file = os_fopen(path.array, "wb");
-	if (!gc->flog.file) {
+	file = os_fopen(path.array, "wb");
+	if (!file) {
 		warn("frame log: could not open '%s'", path.array);
 		dstr_free(&path);
 		dstr_free(&rec);
 		return;
 	}
 
-	setvbuf(gc->flog.file, NULL, _IOFBF, 1 << 16);
+	setvbuf(file, NULL, _IOFBF, 1 << 16);
+	gc->flog.writer = flog_writer_start(file);
+	if (!gc->flog.writer) {
+		warn("frame log: could not start the writer thread for '%s'", path.array);
+		fclose(file);
+		dstr_free(&path);
+		dstr_free(&rec);
+		return;
+	}
 	gc->flog.path = path.array;
 	gc->flog.output = weak;
 	obs_weak_output_addref(weak);
+	signal_handler_connect(obs_output_get_signal_handler(output), "file_changed", flog_file_changed, gc);
 
 	count = shtex->present_count;
 	latest = count ? shtex->present_log[(count - 1) % PRESENT_LOG_SIZE].time_ns : 0;
@@ -2228,8 +2688,8 @@ static void flog_open(struct game_capture *gc, obs_weak_output_t *weak, obs_outp
 	gc->flog.burst_moved0 = gc->lock.burst_moved;
 
 	obs_get_video_info(&ovi);
-	fprintf(gc->flog.file, "# obs-frame-lock log v4\n");
-	fprintf(gc->flog.file,
+	flog_printf(gc, "# obs-frame-lock log v4\n");
+	flog_printf(gc,
 		"# obs=%s fps=%" PRIu32 "/%" PRIu32 " base=%" PRIu32 "x%" PRIu32 " output=%" PRIu32 "x%" PRIu32
 		" capture=%" PRIu32 "x%" PRIu32 " ring=%" PRIu32 " buffering=%s delay=%" PRIu32
 		" gameclock=%s source=%s recording=%s\n",
@@ -2238,7 +2698,7 @@ static void flog_open(struct game_capture *gc, obs_weak_output_t *weak, obs_outp
 		gc->config.buffering && gc->ring.size ? "on" : "off", gc->config.buffer_delay,
 		obs_get_game_clock_enabled() ? (obs_get_game_clock_retime() ? "retime" : "on") : "off",
 		obs_source_get_name(gc->source), rec.array);
-	fprintf(gc->flog.file,
+	flog_printf(gc,
 		"# present: one row per frame the hook copied (counter, present time, ring slot)\n"
 		"# tick: one row per OBS video tick: nominal tick time, wall time, the frame shown (counter, present\n"
 		"#       time, slot), recording frame count, counter change since the previous tick (1 normal,\n"
@@ -2246,10 +2706,10 @@ static void flog_open(struct game_capture *gc, obs_weak_output_t *weak, obs_outp
 		"#       smoothed present time of the shown frame and its position on the timeline (frames);\n"
 		"#       note 'gc m/n' = game-clock stamp, paced with a cadence of m ticks per n game frames, 'paused' = not recorded\n"
 		"# all *_ns values are os_gettime_ns() (QueryPerformanceCounter) nanoseconds\n");
-	fprintf(gc->flog.file,
-		"kind,tick_ns,now_ns,counter,present_ns,out_frames,delta,note,slot,conflicts,smooth_ns,pos\n");
-	fprintf(gc->flog.file, "start,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%d,,,,,,\n",
-		obs_get_video_frame_time(), os_gettime_ns(), count, latest, obs_output_get_total_frames(output));
+	flog_printf(gc, "kind,tick_ns,now_ns,counter,present_ns,out_frames,delta,note,slot,conflicts,smooth_ns,pos\n");
+	flog_printf(gc, "start,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%d,,,,,,\n", obs_get_video_frame_time(),
+		    os_gettime_ns(), count, latest, obs_output_get_total_frames(output));
+	os_event_signal(gc->flog.writer->event);
 
 	info("frame log opened: %s", path.array);
 	obs_enter_graphics();
@@ -2272,14 +2732,14 @@ static void flog_tick(struct game_capture *gc)
 	char lockcols[64];
 
 	if (!enabled) {
-		if (gc->flog.file && gc->config.frame_log && gc->capturing && !gc->shtex_data) {
+		if (gc->flog.writer && gc->config.frame_log && gc->capturing && !gc->shtex_data) {
 			/* between two captures of a restart: OBS let go of the old
 			 * shared block and maps the new one at the hook's next ready
 			 * signal; the log goes on there (reopening it would start the
 			 * file over, losing what the recording logged so far) */
 			return;
 		}
-		if (gc->flog.file)
+		if (gc->flog.writer)
 			flog_close(gc, "capture stopped");
 
 		/* say once per capture why the log cannot run */
@@ -2309,7 +2769,32 @@ static void flog_tick(struct game_capture *gc)
 			flog_close(gc, "recording stopped");
 	}
 
-	if (!gc->flog.file) {
+	if (gc->flog.writer && output) {
+		/* the recording went on in a new file (automatic file splitting):
+		 * the log follows it, so each file has the rows of its own frames */
+		char *split_rec;
+
+		pthread_mutex_lock(&gc->flog.split_mutex);
+		split_rec = gc->flog.split_rec;
+		gc->flog.split_rec = NULL;
+		pthread_mutex_unlock(&gc->flog.split_mutex);
+
+		if (split_rec) {
+			obs_weak_output_t *weak = gc->flog.output;
+
+			obs_weak_output_addref(weak);
+			flog_close(gc, "file split");
+			flog_open(gc, weak, output, split_rec);
+			obs_weak_output_release(weak);
+			bfree(split_rec);
+			if (!gc->flog.writer) {
+				obs_output_release(output);
+				return;
+			}
+		}
+	}
+
+	if (!gc->flog.writer) {
 		obs_weak_output_t *weak = NULL;
 
 		if (gc->flog.check_countdown > 0) {
@@ -2334,10 +2819,10 @@ static void flog_tick(struct game_capture *gc)
 
 		output = obs_weak_output_get_output(weak);
 		if (output)
-			flog_open(gc, weak, output);
+			flog_open(gc, weak, output, NULL);
 		obs_weak_output_release(weak);
 
-		if (!gc->flog.file) {
+		if (!gc->flog.writer) {
 			if (output)
 				obs_output_release(output);
 			return;
@@ -2361,6 +2846,9 @@ static void flog_tick(struct game_capture *gc)
 		count = gc->ring.read; /* only presents the ring has given a slot */
 	for (; read < count; read++) {
 		const volatile struct present_record *rec = &shtex->present_log[read % PRESENT_LOG_SIZE];
+		/* one read of each field (the hook reuses the entry 256 presents later) */
+		const uint64_t time_ns = rec->time_ns;
+		const uint32_t slot_of = rec->slot;
 		const uint64_t counter = rec->counter;
 		uint64_t miss = 0;
 
@@ -2375,19 +2863,18 @@ static void flog_tick(struct game_capture *gc)
 		}
 		{
 			/* Phase 8: a present a burst moved carries its paced time in the smooth_ns column */
-			const uint64_t paced = gc->ring.size ? lock_paced_time(gc, counter, rec->time_ns)
-							     : rec->time_ns;
+			const uint64_t paced = gc->ring.size ? lock_paced_time(gc, counter, time_ns) : time_ns;
 			char pacedcol[32];
 
 			pacedcol[0] = 0;
-			if (paced != rec->time_ns)
+			if (paced != time_ns)
 				snprintf(pacedcol, sizeof(pacedcol), "%" PRIu64, paced);
 			if (miss)
-				fprintf(gc->flog.file, "present,,,%" PRIu64 ",%" PRIu64 ",,,miss %" PRIu64 ",%" PRIu32 ",,%s,\n",
-					counter, rec->time_ns, miss, rec->slot, pacedcol);
+				flog_printf(gc, "present,,,%" PRIu64 ",%" PRIu64 ",,,miss %" PRIu64 ",%" PRIu32 ",,%s,\n",
+					    counter, time_ns, miss, slot_of, pacedcol);
 			else
-				fprintf(gc->flog.file, "present,,,%" PRIu64 ",%" PRIu64 ",,,,%" PRIu32 ",,%s,\n", counter,
-					rec->time_ns, rec->slot, pacedcol);
+				flog_printf(gc, "present,,,%" PRIu64 ",%" PRIu64 ",,,,%" PRIu32 ",,%s,\n", counter,
+					    time_ns, slot_of, pacedcol);
 		}
 	}
 
@@ -2426,10 +2913,11 @@ static void flog_tick(struct game_capture *gc)
 	else
 		lockcols[0] = 0;
 
-	fprintf(gc->flog.file,
-		"tick,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%d,%" PRId64 ",%s,%" PRIu32 ",%" PRIu64 ",%s\n",
-		tick_ns, now_ns, shown, latest, obs_output_get_total_frames(output), delta, note, slot, conflicts,
-		lockcols);
+	flog_printf(gc,
+		    "tick,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%d,%" PRId64 ",%s,%" PRIu32 ",%" PRIu64 ",%s\n",
+		    tick_ns, now_ns, shown, latest, obs_output_get_total_frames(output), delta, note, slot, conflicts,
+		    lockcols);
+	os_event_signal(gc->flog.writer->event);
 
 	gc->flog.presents_read = count;
 	gc->flog.last_counter = shown;
@@ -2550,6 +3038,8 @@ static void game_capture_destroy(void *data)
 	dstr_free(&gc->class);
 	dstr_free(&gc->executable);
 	free_config(&gc->config);
+	dstr_free(&gc->flog.row);
+	pthread_mutex_destroy(&gc->flog.split_mutex);
 	bfree(gc);
 }
 
@@ -2605,7 +3095,12 @@ static inline void get_config(struct game_capture_config *cfg, obs_data_t *setti
 	/* the shown frame sits delay (+1) frames behind the newest one, the hook
 	 * writes one slot ahead and steps over the shown slot, so the ring must
 	 * hold delay + RING_MARGIN slots */
-	if (cfg->buffering && cfg->frame_ring < cfg->buffer_delay + RING_MARGIN) {
+	if (cfg->frame_ring == 1) {
+		/* a limit of 1 is the stock single texture, as the setting's text
+		 * says: there is nothing to buffer with (up to 33.0.1-41 the limit
+		 * was raised instead and 1 did nothing while Buffering was on) */
+		cfg->buffering = false;
+	} else if (cfg->buffering && cfg->frame_ring < cfg->buffer_delay + RING_MARGIN) {
 		cfg->frame_ring = cfg->buffer_delay + RING_MARGIN;
 	}
 }
@@ -2788,6 +3283,8 @@ extern void wait_for_hook_initialization(void);
 static void *game_capture_create(obs_data_t *settings, obs_source_t *source)
 {
 	struct game_capture *gc = bzalloc(sizeof(*gc));
+
+	pthread_mutex_init(&gc->flog.split_mutex, NULL);
 
 	wait_for_hook_initialization();
 
@@ -3018,6 +3515,8 @@ static inline bool init_hook_info(struct game_capture *gc)
 	gc->ring_cap_logged = 0;
 	gc->ring_need_ns = 0;
 	gc->ring_grow_ns = 0;
+	gc->ring_lag_n = gc->ring_lag_ticks = gc->ring_lag_extra = 0;
+	gc->ring_lag_short = gc->ring_lag_logged = false;
 	gc->global_hook_info->frame_ring_size = gc->ring_wanted;
 
 	obs_enter_graphics();
@@ -3783,10 +4282,19 @@ static inline bool init_shmem_capture(struct game_capture *gc)
 	gc->extra_texrender = NULL;
 	gs_texture_destroy(gc->extra_texture);
 	gc->extra_texture = NULL;
+	/* frame-locked capture: a hook that falls back from shared textures to
+	 * shared memory (OpenGL when a later shared-texture init fails) comes
+	 * here without stop_capture.  The ring of the texture capture has to go:
+	 * gc->texture may alias one of its slots (destroying it here and again
+	 * in ring_free was a double free), and ring_tick would read the pixel
+	 * block as a shared-texture block.  ring_free drops the alias. */
+	ring_free(gc);
 	gs_texture_destroy(gc->texture);
 	gc->texture = NULL;
 	gs_texture_t *const texture = gs_texture_create(gc->cx, gc->cy, format, 1, NULL, GS_DYNAMIC);
 	obs_leave_graphics();
+	/* ... and with no ring there is no game clock */
+	game_clock_release(gc);
 
 	bool success = texture != NULL;
 	if (success) {
@@ -3915,6 +4423,13 @@ static bool start_capture(struct game_capture *gc)
 		}
 
 		info("shared texture capture successful");
+		if (gc->memory_capture) {
+			/* (back from memory capture inside one hook: no hook does
+			 * this today, but ring_tick must not stay off if one does) */
+			gc->memory_capture = false;
+			gc->copy_texture = NULL;
+			reset_frame_interval(gc);
+		}
 	}
 
 	return true;

@@ -168,10 +168,17 @@ static void vtable_front_check(struct vtable_front *f, IDXGISwapChain *swap)
 
 	void **table = *(void ***)swap;
 	void *entry = table[f->index];
-	const void *first = hook_follow_jumps(entry);
 
-	if (entry == f->target || entry == f->ours || first == hook_follow_jumps(f->inner) ||
-	    first == hook_follow_jumps(f->target)) {
+	/* this runs at every present: the pointer compares settle it almost
+	 * always, and following the jumps costs system calls (VirtualQuery) */
+	bool ok = entry == f->target || entry == f->ours;
+	if (ok && f->checked)
+		return;
+	if (!ok && f->slot && entry == f->last_seen)
+		return; /* reported already */
+	const void *first = ok ? nullptr : hook_follow_jumps(entry);
+
+	if (ok || first == hook_follow_jumps(f->inner) || first == hook_follow_jumps(f->target)) {
 		/* the table leads to the function we detoured, whose entry leads
 		 * to our hook (or to the front we put there) */
 		if (!f->checked)

@@ -55,8 +55,8 @@ game timeline, slightly delayed. On top of that:
 |---|---|---|---|
 | Game Capture | Buffering | on | Frames are chosen on the game's timeline; off = stock (newest frame). Takes effect at once (the capture restarts once). |
 | Game Capture | Buffer delay (frames) | 2 | Video delay; the properties show the matching audio Sync Offset. |
-| Game Capture | Frame ring limit | 32 | Most frames the hook may keep; the ring starts small and grows only when the game needs it (each slot is one frame of video memory, 33 MB at 4K). 1 = stock single texture. |
-| Game Capture | Frame-lock debug log | off | Writes `<recording>.frames.csv` next to each recording, for diagnosis. |
+| Game Capture | Frame ring limit | 32 | Most frames the hook may keep; the ring starts small and grows only when the game needs it (each slot is one frame of video memory, 33 MB at 4K). 1 = stock single texture, which also turns Buffering off. |
+| Game Capture | Frame-lock debug log | off | Writes `<recording>.frames.csv` next to each recording (and next to each further file after an automatic split), for diagnosis. Written by a thread of its own, so a slow drive does not hold the video back. |
 | `config\obs-studio\basic\profiles\<profile>\basic.ini`, section `[Video]` | `GameClockOutput` | true | OBS's ticks follow the game's clock while a buffering Game Capture source is capturing. |
 | same | `GameClockRetime` | true | With the above: constant frame rate file at the game's rate (true) or variable frame rate file with real-time timestamps (false). |
 
@@ -75,6 +75,12 @@ The replay buffer has not been tested with them.
   effect, and a menu running at 1000 fps means 1000 GPU copies per second.
 - If the game runs out of video or system memory for the ring, the hook keeps
   a smaller ring until the game exits; the OBS log says "its ring is limited".
+- Frame generation (DLSS, NVIDIA Smooth Motion): the ring grows about half a
+  second after the capture starts (9 slots for 2x at 60 presents per second,
+  28 for 6x at 500), and the capture restarts once for that. A warning
+  "frame ring: ... the frame due was older than the ring" in the OBS log means
+  frames were repeated because the ring was too small or OBS's own ticks ran
+  late; the ring then grows by one slot, at most four times per game start.
 - An alt-tab out of a fullscreen DirectX game restarts the capture once; the
   recording shows the last frame for that moment.
 - Overlays: the check runs when the capture starts, so RTSS started in the

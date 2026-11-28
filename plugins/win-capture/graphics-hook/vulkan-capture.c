@@ -1347,7 +1347,12 @@ static void vk_outer_hooks_install(struct vk_data *data)
 	const bool ours = top_fn == (PFN_obs_present)OBS_QueuePresentKHR;
 
 	const bool new_export = export_fn && !outer_target_seen(export_fn);
-	const bool new_top = top_fn && top_fn != export_fn && !outer_target_seen(top_fn);
+	/* our own chain function is only a target once someone has patched its
+	 * entry; until then it must not be put on the list of functions seen,
+	 * or an overlay that patches it later (started after the game) would
+	 * never be looked at again */
+	const bool new_top = top_fn && top_fn != export_fn && (!ours || entry_is_patched(top_fn, &jmp)) &&
+			     !outer_target_seen(top_fn);
 	if (!new_export && !new_top)
 		goto done;
 

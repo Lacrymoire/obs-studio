@@ -853,6 +853,11 @@ static inline void video_sleep(struct obs_core_video *video, uint64_t *p_time, u
 		 * presented by the game (the master's smoothed clock) rather than
 		 * with the tick time; strictly increasing whatever the source does */
 		uint64_t ts = frame_ts ? frame_ts : cur_time;
+		/* (never far ahead of the tick either: a stamp in the future
+		 * would hold the following ones an eighth of an interval apart
+		 * until real time caught up with it) */
+		if (ts > cur_time + interval_ns * 2)
+			ts = cur_time + interval_ns * 2;
 		if (ts <= video->game_clock_last_ts)
 			ts = video->game_clock_last_ts + interval_ns / 8;
 		video->game_clock_last_ts = ts;

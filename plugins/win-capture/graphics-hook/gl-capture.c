@@ -637,10 +637,16 @@ static void gl_shtex_capture(void)
 unlock:
 	obsglDXUnlockObjectsNV(data.gl_device, 1, &data.gl_dxobj[slot]);
 
+	/* the present time is taken here, as the Direct3D paths take it (after
+	 * the copy, before the game's present); the entry is published after
+	 * the dummy present, which is what makes the copy visible to OBS and
+	 * whose own duration was in the stamp up to 33.0.1-41 */
+	const uint64_t present_ns = os_gettime_ns();
+
 	IDXGISwapChain_Present(data.dxgi_swap, 0, 0);
 
 	if (copied)
-		capture_log_present(data.shtex_info, slot);
+		capture_log_present_at(data.shtex_info, slot, present_ns);
 }
 
 static void gl_shmem_capture_copy(int i)

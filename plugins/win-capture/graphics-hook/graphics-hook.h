@@ -114,11 +114,23 @@ static inline void *get_offset_addr(HMODULE module, uint32_t offset)
  * overwrites what OBS draws and never waits for it. */
 extern uint32_t capture_ring_next_slot;
 
+/* the shared data block mapped now (NULL: none).  A process with two capture
+ * paths (two Vulkan devices, Direct3D next to Vulkan) has one block between
+ * them: when one path frees the capture, the pointer the other one kept is
+ * unmapped, and it may be mapped again elsewhere by the time that path
+ * presents.  The helpers below only touch a block that is the current one. */
+extern const void *capture_shared_block(void);
+
+static inline bool capture_shtex_current(const struct shtex_data *shtex)
+{
+	return shtex && (const void *)shtex == capture_shared_block();
+}
+
 static inline uint32_t capture_next_slot(struct shtex_data *shtex)
 {
 	uint32_t slot;
 
-	if (!shtex || shtex->ring_size <= 1)
+	if (!capture_shtex_current(shtex) || shtex->ring_size <= 1)
 		return 0;
 
 	slot = capture_ring_next_slot % shtex->ring_size;
@@ -135,20 +147,25 @@ static inline uint32_t capture_next_slot(struct shtex_data *shtex)
  * into the shared texture slot.  The record is written first and the count
  * published last with an interlocked store, so the OBS side never reads a
  * half-written record and the 64-bit count stays atomic from the 32-bit hook. */
-static inline void capture_log_present(struct shtex_data *shtex, uint32_t slot)
+static inline void capture_log_present_at(struct shtex_data *shtex, uint32_t slot, uint64_t time_ns)
 {
 	uint64_t n;
 	struct present_record *rec;
 
-	if (!shtex)
+	if (!capture_shtex_current(shtex))
 		return;
 
 	n = shtex->present_count;
 	rec = &shtex->present_log[n % PRESENT_LOG_SIZE];
-	rec->time_ns = os_gettime_ns();
+	rec->time_ns = time_ns;
 	rec->counter = n + 1;
 	rec->slot = slot;
 	InterlockedExchange64((volatile LONG64 *)&shtex->present_count, (LONG64)(n + 1));
+}
+
+static inline void capture_log_present(struct shtex_data *shtex, uint32_t slot)
+{
+	capture_log_present_at(shtex, slot, os_gettime_ns());
 }
 
 /* ------------------------------------------------------------------------- */
@@ -307,7 +324,7 @@ static inline bool capture_should_init(void)
  * at the new size at the same present, the path a swap chain rebuild takes. */
 static inline bool capture_ring_resize_wanted(const struct shtex_data *shtex)
 {
-	return shtex && capture_active() && shtex->ring_size != capture_ring_size_wanted();
+	return capture_shtex_current(shtex) && capture_active() && shtex->ring_size != capture_ring_size_wanted();
 }
 
 /* Frame-locked capture: a ring that does not fit.  When a slot after the

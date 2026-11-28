@@ -835,6 +835,11 @@ static inline void thread_data_free(void)
 	memset(&thread_data, 0, sizeof(thread_data));
 }
 
+const void *capture_shared_block(void)
+{
+	return shmem_info;
+}
+
 void capture_free(void)
 {
 	thread_data_free();
@@ -879,13 +884,19 @@ static bool init_dll(void)
 
 __declspec(thread) int captured_in_front = 0;
 
-static bool code_readable(const void *p, size_t n)
+/* readable bytes from p to the end of its memory region (0: none) */
+static size_t code_avail(const void *p)
 {
 	MEMORY_BASIC_INFORMATION mbi;
 	if (!p || !VirtualQuery(p, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT ||
 	    (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
-		return false;
-	return (const uint8_t *)p + n <= (const uint8_t *)mbi.BaseAddress + mbi.RegionSize;
+		return 0;
+	return (size_t)((const uint8_t *)mbi.BaseAddress + mbi.RegionSize - (const uint8_t *)p);
+}
+
+static bool code_readable(const void *p, size_t n)
+{
+	return code_avail(p) >= n;
 }
 
 /* the first instruction of a function somebody detoured is a jump (RTSS
@@ -895,14 +906,16 @@ static const void *jump_target(const uint8_t *p)
 {
 	/* jmp rel8: a hot-patch entry (32-bit system DLLs) jumps back into
 	 * the padding before the function, where the long jump sits */
-	if (code_readable(p, 2) && p[0] == 0xEB) {
+	/* each pattern asks only for the bytes it reads (a stub in the last
+	 * bytes of a page was missed while 12 were asked for whatever it was) */
+	const size_t avail = code_avail(p);
+
+	if (avail >= 2 && p[0] == 0xEB) {
 		return p + 2 + *(const int8_t *)(p + 1);
 	}
-	if (!code_readable(p, 12))
-		return NULL;
-	if (p[0] == 0xE9) /* jmp rel32 */
+	if (avail >= 5 && p[0] == 0xE9) /* jmp rel32 */
 		return p + 5 + *(const int32_t *)(p + 1);
-	if (p[0] == 0xFF && p[1] == 0x25) { /* jmp [mem] */
+	if (avail >= 6 && p[0] == 0xFF && p[1] == 0x25) { /* jmp [mem] */
 #ifdef _WIN64
 		const void *const *slot = (const void *const *)(p + 6 + *(const int32_t *)(p + 2));
 #else
@@ -910,9 +923,16 @@ static const void *jump_target(const uint8_t *p)
 #endif
 		return code_readable(slot, sizeof(*slot)) ? *slot : NULL;
 	}
-	if (p[0] == 0x48 && p[1] == 0xB8 && p[10] == 0xFF && p[11] == 0xE0) /* mov rax, imm64; jmp rax */
+#ifdef _WIN64
+	if (avail >= 7 && p[0] == 0x48 && p[1] == 0xFF && p[2] == 0x25) { /* rex.w jmp [rip + rel32] */
+		const void *const *slot = (const void *const *)(p + 7 + *(const int32_t *)(p + 3));
+
+		return code_readable(slot, sizeof(*slot)) ? *slot : NULL;
+	}
+	if (avail >= 12 && p[0] == 0x48 && p[1] == 0xB8 && p[10] == 0xFF && p[11] == 0xE0) /* mov rax, imm64; jmp rax */
 		return *(const void *const *)(p + 2);
-	if (p[0] == 0x68 && p[5] == 0xC3) /* push imm32; ret */
+#endif
+	if (avail >= 6 && p[0] == 0x68 && p[5] == 0xC3) /* push imm32; ret */
 		return (const void *)(uintptr_t)(*(const uint32_t *)(p + 1));
 	return NULL;
 }
@@ -921,7 +941,7 @@ static const void *jump_target(const uint8_t *p)
 const void *hook_follow_jumps(const void *fn)
 {
 	const void *cur = fn;
-	for (int hops = 0; hops < 4 && cur; hops++) {
+	for (int hops = 0; hops < 8 && cur; hops++) {
 		const void *next = jump_target(cur);
 		if (!next)
 			break;

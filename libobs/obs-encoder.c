@@ -1907,8 +1907,9 @@ static const char *receive_audio_name = "receive_audio";
  * audio has to follow.  Every audio chunk passes through a same-rate resampler
  * whose rate is trimmed so that the audio sent to the encoder tracks the paired
  * video encoder's file time (its frame count), keeping the offset the two had
- * when the audio started.  The lag is filtered over about two seconds and
- * corrected over the next second, at most one percent; a 59.8 fps game needs
+ * when the audio started.  The trim is the measured rate of the video file
+ * time plus the filtered lag spread over the next two seconds, at most five
+ * percent; a 59.8 fps game needs
  * about 160 of 48000 samples removed per second (0.3 %, six cents of pitch). */
 /* The marks and the lookups use pause-adjusted time (the raw timestamp less
  * the encoder's pause offset, the same value for the video and the audio
@@ -2106,7 +2107,7 @@ static void retime_audio(struct obs_encoder *encoder, struct audio_data *audio)
 	 * before the pause, and the chunk read as a lag of the pause's length:
 	 * the trim swung by several percent and took seconds to settle.  A
 	 * chunk whose timestamp steps back is not measured; the trim stays */
-	if (have_vtime && encoder->retime_rs && audio->timestamp < encoder->retime_last_ts)
+	if (encoder->retime_rs && audio->timestamp < encoder->retime_last_ts)
 		have_vtime = false;
 	else
 		encoder->retime_last_ts = audio->timestamp;

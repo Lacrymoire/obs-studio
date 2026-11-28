@@ -30,6 +30,7 @@ extern struct obs_source_info game_capture_info;
 static HANDLE init_hooks_thread = NULL;
 static update_info_t *update_info = NULL;
 
+extern void game_capture_flog_reap(bool wait);
 extern bool cached_versions_match(void);
 extern bool load_cached_graphics_offsets(bool is32bit, const char *config_path);
 extern bool load_graphics_offsets(bool is32bit, bool use_hook_address_cache, const char *config_path);
@@ -156,6 +157,8 @@ bool obs_module_load(void)
 void obs_module_unload(void)
 {
 	wait_for_hook_initialization();
+	/* frame-lock debug logs still being written out (see flog_writer) */
+	game_capture_flog_reap(true);
 	update_info_destroy(update_info);
 	compat_json_free();
 }

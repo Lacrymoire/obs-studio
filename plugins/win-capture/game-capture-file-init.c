@@ -386,7 +386,9 @@ static bool update_hook_file(bool b64, struct hook_stamp *stamp)
 			warn("failed to install %ls (%lu)", dst_json, GetLastError());
 			return false;
 		}
-		if (!CopyFileW(src, dst, false)) {
+		/* (the DLL may be there, and held loaded by a running program,
+		 * while only the json is missing) */
+		if (!copy_over_busy_file(src, dst)) {
 			warn("failed to install %ls (%lu)", dst, GetLastError());
 			return false;
 		}

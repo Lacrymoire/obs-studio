@@ -1360,9 +1360,10 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 			if (enc->codec != CODEC_AV1 && enc->props.bf > 0) {
 				video_t *video = obs_encoder_video(enc->encoder);
 				const struct video_output_info *voi = video_output_get_info(video);
-				/* nominal duration of one encoded frame in units of the packet timebase */
-				int64_t frame = packet->timebase_den * (int64_t)voi->fps_den / (int64_t)voi->fps_num *
-						(int64_t)obs_encoder_get_frame_rate_divisor(enc->encoder);
+				/* nominal duration of one encoded frame in units of the packet timebase
+				 * (obs_encoder_video is the encoder's own output: its fps_den already
+				 * holds the frame rate divisor) */
+				int64_t frame = packet->timebase_den * (int64_t)voi->fps_den / (int64_t)voi->fps_num;
 				int64_t first;
 
 				deque_peek_front(&enc->dts_list, &first, sizeof(first));
