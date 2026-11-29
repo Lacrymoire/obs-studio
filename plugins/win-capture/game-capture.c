@@ -249,6 +249,19 @@ struct game_capture_config {
  * mode ends) keeps the lead limit of a burst's last present; up to 33.0.1-41
  * the place counted on to 24 and such a present could be paced 120 to 140 ms
  * ahead for a fifth of a second. */
+/* The paced step is the window's mean gap, but at most LOCK_BURST_STEP_OVER x
+ * the median step of the bursts the window holds whole (each long gap and the
+ * short gaps after it, over the presents they span), when it holds at least
+ * LOCK_BURST_STEP_MIN of them.  A hitch of several frames (four render
+ * intervals of twice the length, 2x generation at 60/s, 2026-11-29) left the
+ * mean a third too long until the long gaps had left the window: the pairs
+ * were paced 22 and 11 ms apart and about a dozen frames were recorded twice
+ * in the half second after the hitch.  The mean itself stays the rule below
+ * that limit: one dropped frame makes it 8 % too long, which gives the lead
+ * the drop used up back within the window, and the next drop costs one
+ * repeated frame again and not two. */
+#define LOCK_BURST_STEP_OVER 1.1
+#define LOCK_BURST_STEP_MIN 3
 #define CADENCE_BURST_MAX_N 2
 /* Phase 6 cadence (see cadence_choose): m output ticks per n game frames */
 #define CADENCE_KEEP 0.03      /* residual (paced tick rate / output rate - 1) a cadence may drift to before it is re-chosen */
@@ -443,7 +456,8 @@ struct game_capture {
 		uint32_t burst_factor;   /* presents per burst (lock_burst_measure) */
 		uint32_t burst_run_max;  /* short gaps in the longest whole burst of the window */
 		uint64_t burst_sum;
-		double burst_step_ns;    /* mean gap over the window: the paced spacing */
+		double burst_step_ns;    /* the paced spacing: mean gap over the window, see LOCK_BURST_STEP_OVER */
+		double burst_med_ns;     /* median step of the window's whole bursts, 0 = too few (lock_burst_measure) */
 		bool burst;              /* burst mode: presents paced out, frames chosen by the paced times */
 		bool raw_now;            /* this tick chose by the paced/present times (no cadence) */
 		uint64_t burst_raw_last_ns, burst_paced_last_ns;
@@ -825,17 +839,22 @@ static uint32_t lock_burst_runs(const struct game_capture *gc)
 
 /* the size of the bursts in the window (see LOCK_BURST_STALL's neighbour
  * comment): sets burst_factor and burst_run_max; kept while the window holds
- * no whole burst */
+ * no whole burst.  Also their median step, burst_med_ns (LOCK_BURST_STEP_OVER). */
 static void lock_burst_measure(struct game_capture *gc)
 {
 	const uint32_t first = gc->lock.burst_n == LOCK_BURST_WIN ? gc->lock.burst_head : 0;
 	uint32_t len[LOCK_BURST_WIN / 2 + 1];
-	uint32_t n = 0, run = 0, j, k;
+	double steps[LOCK_BURST_WIN];
+	double span = 0.0; /* the long gap and the short gaps counted since */
+	uint32_t n = 0, ns = 0, run = 0, j, k;
 	bool open = false; /* a long gap came before the run being counted */
 
 	for (j = 0; j < gc->lock.burst_n; j++) {
-		if (gc->lock.burst_short[(first + j) % LOCK_BURST_WIN]) {
+		const uint32_t i = (first + j) % LOCK_BURST_WIN;
+
+		if (gc->lock.burst_short[i]) {
 			run++;
+			span += (double)gc->lock.burst_gaps[i];
 			continue;
 		}
 		if (open && run && n < LOCK_BURST_WIN / 2 + 1) {
@@ -843,9 +862,18 @@ static void lock_burst_measure(struct game_capture *gc)
 				len[k] = len[k - 1];
 			len[k] = run;
 		}
+		if (open && ns < LOCK_BURST_WIN) {
+			const double step = span / (double)(run + 1);
+
+			for (k = ns++; k > 0 && steps[k - 1] > step; k--)
+				steps[k] = steps[k - 1];
+			steps[k] = step;
+		}
 		open = true;
 		run = 0;
+		span = (double)gc->lock.burst_gaps[i];
 	}
+	gc->lock.burst_med_ns = ns >= LOCK_BURST_STEP_MIN ? steps[ns / 2] : 0.0;
 	if (n) {
 		gc->lock.burst_factor = len[n / 2] + 1;
 		gc->lock.burst_run_max = len[n - 1];
@@ -920,8 +948,11 @@ static uint64_t lock_pace(struct game_capture *gc, uint64_t time_ns)
 				info("frame lock: frame-generation bursts ended (presents %.2f ms apart on average)",
 				     mean / 1000000.0);
 			}
+			gc->lock.burst_med_ns = 0.0;
 			if (gc->lock.burst)
 				lock_burst_measure(gc);
+			if (gc->lock.burst_med_ns > 0.0 && mean > LOCK_BURST_STEP_OVER * gc->lock.burst_med_ns)
+				gc->lock.burst_step_ns = LOCK_BURST_STEP_OVER * gc->lock.burst_med_ns;
 		}
 	}
 	if (time_ns > gc->lock.burst_raw_last_ns)
