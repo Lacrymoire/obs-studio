@@ -276,6 +276,24 @@ struct game_capture_config {
 #define CADENCE_FAST_MAX_N 12                   /* longest cycle for a fast game */
 #define CADENCE_TURN 0.02      /* with no pattern in force: a turn of the game's rate by this much is wander evidence */
 #define CADENCE_CHANGE_NS 2000000000ULL /* the rate must be outside the band this long before a change */
+/* A fast game's cycle (2/3 for 90 fps, 1/2 for 120) is only worth its speed
+ * change while the game holds the rate.  An uncapped game that wanders
+ * through 80-94 fps crosses 3/4, 8/11, 5/7, 7/10, 2/3 and 7/11 one after
+ * the other: each was taken as the fit passed its band and then held for
+ * CADENCE_CHANGE_NS while the paced ticks followed the game 2-5 % away from
+ * the output rate, so the file time moved 50-100 ms against real time within
+ * two seconds, further than the audio can follow (007 First Light uncapped
+ * on 33.0.1-44/-45: audio up to 85 ms early, its pitch bent by 3 %).  So such
+ * a cycle is taken only after the rate has sat in its band for
+ * CADENCE_FAST_DWELL_NS, and given up at once when its paced ticks have
+ * moved the file CADENCE_FAST_SHIFT_NS against real time beyond the drift the
+ * keep band allows; the output then runs on its own grid at true speed.  (A
+ * single step further than CADENCE_FAST_SNAP from the nominal tick is the
+ * fitted clock's anchor moving after a hitch, which says nothing about the
+ * rate, and is not counted.) */
+#define CADENCE_FAST_DWELL_NS 1000000000ULL
+#define CADENCE_FAST_SHIFT_NS 4000000.0
+#define CADENCE_FAST_SNAP 0.12 /* of the tick: a step further off is the clock's anchor moving after a hitch, not the rate */
 
 typedef DPI_AWARENESS_CONTEXT(WINAPI *PFN_SetThreadDpiAwarenessContext)(DPI_AWARENESS_CONTEXT);
 typedef DPI_AWARENESS_CONTEXT(WINAPI *PFN_GetThreadDpiAwarenessContext)(VOID);
@@ -424,6 +442,10 @@ struct game_capture {
 		uint64_t cad_changes;
 		int cad_dir;             /* direction of the last cadence change (+1 more ticks per frame, -1 fewer, 0 none) */
 		double cad_last_r;       /* ticks per game frame at the last change, or at the last turn while no cadence is in force */
+		uint32_t cad_cand_m, cad_cand_n; /* a fast game's cycle waiting out CADENCE_FAST_DWELL_NS (0 = none) */
+		uint64_t cad_cand_ns;    /* ... since when the rate has sat in its band */
+		uint64_t cad_prev_next;  /* the paced tick asked for at the last tick (0 = that tick was not paced) */
+		double cad_shift_ns;     /* fast cycle: file time its ticks moved against real time beyond the keep band */
 		uint64_t delay_ns;       /* buffer delay used this tick: the setting, or less when the ring is short */
 		/* Phase 6 grid slots (lock_add): the clock runs over slots, not
 		 * presents; a game on a vblank grid that misses a vblank has left a
@@ -2008,6 +2030,13 @@ static inline double cadence_keep(uint32_t m, uint32_t n, double r)
 	return CADENCE_KEEP;
 }
 
+/* a game faster than the output on a cycle that leaves frames out (anything
+ * but 1/1): see CADENCE_FAST_DWELL_NS */
+static inline bool cadence_fast_cycle(uint32_t m, uint32_t n, double r)
+{
+	return r < 1.0 && !(m == 1 && n == 1);
+}
+
 /* the game-clock output stops following this source (no cadence any more, or
  * the capture stopped: libobs falls back to its own grid at the next tick
  * nobody stamps) */
@@ -2024,6 +2053,9 @@ static void game_clock_release(struct game_capture *gc)
 	gc->lock.vfr_now = false;
 	gc->lock.cad_m = gc->lock.cad_n = 0;
 	gc->lock.cad_out_ns = 0;
+	gc->lock.cad_cand_m = gc->lock.cad_cand_n = 0;
+	gc->lock.cad_prev_next = 0;
+	gc->lock.cad_shift_ns = 0.0;
 }
 
 static void game_clock_tick(struct game_capture *gc, bool repeat)
@@ -2046,7 +2078,29 @@ static void game_clock_tick(struct game_capture *gc, bool repeat)
 			/* a fresh fit over a few presents is too rough to choose or
 			 * judge a cadence by (a 16-point fit across a hitch once read
 			 * a 120 fps game as 35 fps): the cadence in force stays and
-			 * the ticks run nominally until the fit spans a second */
+			 * the ticks run nominally until the fit spans a second.  (A
+			 * cycle waiting to be taken starts its wait again.) */
+			gc->lock.cad_cand_m = gc->lock.cad_cand_n = 0;
+		} else if (m && cadence_fast_cycle(m, n, r) && fabs(gc->lock.cad_shift_ns) >= CADENCE_FAST_SHIFT_NS) {
+			/* a fast game's cycle that has cost the file its allowance of
+			 * time: given up at once, whatever the fitted period says (the
+			 * paced ticks follow the fitted line, which moves ahead of its
+			 * slope while the game speeds up).  The way the rate left
+			 * counts like a change. */
+			const int dir = r > (double)m / (double)n ? 1 : -1;
+
+			info("game-clock output: cadence %" PRIu32 "/%" PRIu32
+			     " given up (game %.2f fps, its ticks moved the file %+.1f ms against real time)",
+			     m, n, 1e9 / gc->lock.period_ns, -gc->lock.cad_shift_ns / 1000000.0);
+			if (gc->lock.cad_dir && dir != gc->lock.cad_dir)
+				lock_wander_event(gc, now);
+			gc->lock.cad_dir = dir;
+			gc->lock.cad_last_r = r;
+			m = n = 0;
+			gc->lock.cad_out_ns = 0;
+			gc->lock.cad_cand_m = gc->lock.cad_cand_n = 0;
+			gc->lock.cad_shift_ns = 0.0;
+			gc->lock.cad_refused = true; /* said above */
 		} else if (m) {
 			e = ((double)m / (double)n) / r - 1.0;
 			if (fabs(e) > cadence_keep(m, n, r) || n > max_n) {
@@ -2093,6 +2147,7 @@ static void game_clock_tick(struct game_capture *gc, bool repeat)
 						n = n2;
 						e = e2;
 						gc->lock.cad_changes++;
+						gc->lock.cad_shift_ns = 0.0;
 					}
 					gc->lock.cad_out_ns = 0;
 				}
@@ -2100,7 +2155,24 @@ static void game_clock_tick(struct game_capture *gc, bool repeat)
 				gc->lock.cad_out_ns = 0;
 			}
 		} else {
-			if (cadence_choose(r, max_n, &m, &n, &e)) {
+			const bool fits = cadence_choose(r, max_n, &m, &n, &e);
+			bool waiting = false;
+
+			if (fits && cadence_fast_cycle(m, n, r)) {
+				/* a fast game's cycle: only once the rate has sat in
+				 * its band for CADENCE_FAST_DWELL_NS */
+				if (gc->lock.cad_cand_m != m || gc->lock.cad_cand_n != n) {
+					gc->lock.cad_cand_m = m;
+					gc->lock.cad_cand_n = n;
+					gc->lock.cad_cand_ns = now;
+				}
+				waiting = now - gc->lock.cad_cand_ns < CADENCE_FAST_DWELL_NS;
+			} else {
+				gc->lock.cad_cand_m = gc->lock.cad_cand_n = 0;
+			}
+			if (waiting) {
+				m = n = 0;
+			} else if (fits) {
 				/* a pattern after none: which way the rate came */
 				if (gc->lock.cad_last_r > 0.0) {
 					const int dir = r > gc->lock.cad_last_r ? 1 : -1;
@@ -2110,6 +2182,7 @@ static void game_clock_tick(struct game_capture *gc, bool repeat)
 					gc->lock.cad_dir = dir;
 				}
 				gc->lock.cad_last_r = r;
+				gc->lock.cad_shift_ns = 0.0;
 			} else {
 				m = n = 0;
 				if (!(gc->lock.cad_last_r > 0.0)) {
@@ -2137,7 +2210,7 @@ static void game_clock_tick(struct game_capture *gc, bool repeat)
 			}
 			gc->lock.cad_out_ns = 0;
 		}
-		if (!m && !gc->lock.fresh && !gc->lock.cad_refused) {
+		if (!m && !gc->lock.fresh && !gc->lock.cad_refused && !gc->lock.cad_cand_m) {
 			info("game-clock output: no frame pattern fits a game at %.2f fps; the output keeps its own grid "
 			     "(true speed) for this source",
 			     1e9 / gc->lock.period_ns);
@@ -2168,11 +2241,37 @@ static void game_clock_tick(struct game_capture *gc, bool repeat)
 				frame_ts = (uint64_t)(lock_time_of_x(gc, x) + delay);
 				next_tick = (uint64_t)(lock_time_of_x(gc, xn) + delay);
 				gc->lock.vfr_paced++;
+				if (gc->lock.cad_prev_next && cadence_fast_cycle(m, n, r)) {
+					/* the step between two paced ticks against the
+					 * nominal one is file time moved against real
+					 * time; the keep band's share of every step is
+					 * let go, so a rate inside the band adds up to
+					 * nothing and jitter cancels */
+					const double allow = cadence_keep(m, n, r) * (double)interval;
+					const double moved = (double)(int64_t)(next_tick - gc->lock.cad_prev_next) -
+							     (double)interval;
+
+					if (fabs(moved) <= CADENCE_FAST_SNAP * (double)interval) {
+						double shift = gc->lock.cad_shift_ns + moved;
+
+						if (shift > allow)
+							shift -= allow;
+						else if (shift < -allow)
+							shift += allow;
+						else
+							shift = 0.0;
+						gc->lock.cad_shift_ns = shift;
+					}
+				}
 			}
 			gc->lock.vfr_frames++;
 			if (repeat)
 				gc->lock.vfr_repeats++;
 		}
+	} else {
+		/* no fitted clock this tick (present times, no lock): a cycle
+		 * waiting to be taken starts its wait again */
+		gc->lock.cad_cand_m = gc->lock.cad_cand_n = 0;
 	}
 
 	if (vfr != gc->lock.vfr) {
@@ -2186,6 +2285,7 @@ static void game_clock_tick(struct game_capture *gc, bool repeat)
 		gc->lock.vfr = vfr;
 	}
 	gc->lock.vfr_now = vfr && !gc->lock.starved_now && !gc->lock.fresh;
+	gc->lock.cad_prev_next = next_tick;
 	obs_video_set_game_clock_tick(frame_ts, next_tick, skip);
 }
 
