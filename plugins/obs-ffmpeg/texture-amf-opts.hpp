@@ -24,8 +24,8 @@ static void amf_apply_opt(amf_base *enc, obs_option *opt)
 	bool hevc = enc->codec == amf_codec_type::HEVC;
 	bool av1 = enc->codec == amf_codec_type::AV1;
 
-	/* frame-locked fork: read by amf_get_feed_opts(), not encoder properties */
-	if (strcmp(opt->name, "feed") == 0 || strcmp(opt->name, "gpu_priority") == 0) {
+	/* frame-locked fork: read by amf_get_feed_opts(), not an encoder property */
+	if (strcmp(opt->name, "feed") == 0) {
 		return;
 	}
 

@@ -21,6 +21,8 @@
 #include <dxgi.h>
 #include <d3d11.h>
 #include <d3d11_1.h>
+#include <winternl.h>
+#include <d3dkmthk.h>
 
 #include <util/windows/device-enum.h>
 #include <util/windows/HRError.hpp>
@@ -208,9 +210,6 @@ struct amf_texencode : amf_base, public AMFSurfaceObserver {
 	ComPtr<ID3D11Device> device;
 	ComPtr<ID3D11DeviceContext> context;
 
-	/* frame-locked fork: test switch, see amf_get_feed_opts() */
-	bool feed_amf_surface = false;
-
 	inline amf_texencode() : amf_base(false) {}
 	~amf_texencode() { os_atomic_set_bool(&destroying, true); }
 
@@ -326,24 +325,26 @@ static HMODULE get_lib(const char *lib)
 
 #define AMD_VENDOR_ID 0x1002
 
-/* frame-locked fork: how the frames reach the AMD encoder. With Windows' hardware-accelerated GPU
- * scheduling on, the stock hand-over (a second D3D11 device, a pooled texture, CopyResource, and
- * CreateSurfaceFromDX11Native) made a game on a Radeon RX 7900 XTX miss its flips while OBS itself
- * lost nothing; x264 (frames through system memory) and AMD's own recorder did not. These switches,
- * read from the "AMF/FFmpeg Options" box, select another hand-over without a rebuild:
- *   feed=memory       the frames go through system memory (OBS's fallback AMF encoder)
- *   feed=amf          the frame is copied into a surface the AMF context allocates itself
- *   gpu_priority=N    SetGPUThreadPriority(N) on the encoder's D3D11 device (-7 .. 7)
- * H.264 only for now. */
-/* The slice of a texture array an AMF surface lives in; AMF's key for ID3D11Texture2D private data
- * (not in the SDK's public headers; FFmpeg's amfenc.c carries the same definition). */
-static const GUID amf_texture_array_index_guid = {0x28115527, 0xe7c3, 0x4b66, {0x99, 0xd3, 0x4f, 0x2a, 0xe6, 0xb4, 0x7f, 0xaf}};
+typedef HRESULT(WINAPI *CREATEDXGIFACTORY1PROC)(REFIID, void **);
 
+/* frame-locked fork: how the frames reach the AMD encoder.
+ *
+ * The stock hand-over is a texture one: a second D3D11 device opens OBS's NV12 texture, copies it
+ * into a pooled texture and gives that to AMF (amf_encode_tex). With Windows' hardware-accelerated
+ * GPU scheduling on, that route made a game on a Radeon RX 7900 XTX miss its flips for as long as a
+ * recording ran (PresentMon: 15-27 of 60 frames a second shown early or late, card time per frame
+ * 15-18 ms instead of 10.5), although OBS and the encoder lost nothing and the file was smooth.
+ * AMD's own recorder, x264, and this encoder with scheduling off were all fine. Copying into a
+ * surface AMF allocates itself, or lowering the encoder device's GPU thread priority, changed
+ * nothing (build 33.0.1-44); passing the frames through system memory, which is what OBS's
+ * fallback AMF encoders do, cured it capped and uncapped.
+ *
+ * So the "frame_feed" setting picks the route: "texture" (stock), "memory" (the fallback encoder),
+ * or "auto" = memory when GPU scheduling is on for the adapter OBS renders on. "feed=memory" or
+ * "feed=texture" in the AMF/FFmpeg options box overrides the setting. */
 struct amf_feed_opts {
 	bool memory = false;
-	bool amf_surface = false;
-	bool has_priority = false;
-	int priority = 0;
+	bool texture = false;
 };
 
 static amf_feed_opts amf_get_feed_opts(obs_data_t *settings)
@@ -362,10 +363,7 @@ static amf_feed_opts amf_get_feed_opts(obs_data_t *settings)
 
 		if (strcmp(name, "feed") == 0) {
 			fo.memory = strcmp(value, "memory") == 0;
-			fo.amf_surface = strcmp(value, "amf") == 0;
-		} else if (strcmp(name, "gpu_priority") == 0) {
-			fo.has_priority = true;
-			fo.priority = atoi(value);
+			fo.texture = strcmp(value, "texture") == 0;
 		}
 	}
 	obs_free_options(opts);
@@ -373,7 +371,85 @@ static amf_feed_opts amf_get_feed_opts(obs_data_t *settings)
 	return fo;
 }
 
-typedef HRESULT(WINAPI *CREATEDXGIFACTORY1PROC)(REFIID, void **);
+/* Is hardware-accelerated GPU scheduling on for the adapter OBS renders on? Same query as
+ * libobs-d3d11 uses for its log line. */
+static bool amf_gpu_scheduling_enabled()
+{
+	HMODULE dxgi = get_lib("DXGI.dll");
+	if (!dxgi) {
+		return false;
+	}
+
+	CREATEDXGIFACTORY1PROC create_dxgi = (CREATEDXGIFACTORY1PROC)GetProcAddress(dxgi, "CreateDXGIFactory1");
+	if (!create_dxgi) {
+		return false;
+	}
+
+	ComPtr<IDXGIFactory> factory;
+	ComPtr<IDXGIAdapter> adapter;
+	DXGI_ADAPTER_DESC desc;
+	obs_video_info ovi;
+
+	if (!obs_get_video_info(&ovi)) {
+		return false;
+	}
+	if (FAILED(create_dxgi(__uuidof(IDXGIFactory2), (void **)&factory))) {
+		return false;
+	}
+	if (FAILED(factory->EnumAdapters(ovi.adapter, &adapter))) {
+		return false;
+	}
+	if (FAILED(adapter->GetDesc(&desc))) {
+		return false;
+	}
+
+	D3DKMT_OPENADAPTERFROMLUID kmt_open{};
+	kmt_open.AdapterLuid = desc.AdapterLuid;
+	if (FAILED(D3DKMTOpenAdapterFromLuid(&kmt_open))) {
+		return false;
+	}
+
+	D3DKMT_WDDM_2_7_CAPS caps = {};
+	D3DKMT_QUERYADAPTERINFO args = {};
+	args.hAdapter = kmt_open.hAdapter;
+	args.Type = KMTQAITYPE_WDDM_2_7_CAPS;
+	args.pPrivateDriverData = &caps;
+	args.PrivateDriverDataSize = sizeof(caps);
+	const NTSTATUS res = D3DKMTQueryAdapterInfo(&args);
+
+	D3DKMT_CLOSEADAPTER kmt_close = {kmt_open.hAdapter};
+	D3DKMTCloseAdapter(&kmt_close);
+
+	return SUCCEEDED(res) && caps.HwSchEnabled;
+}
+
+/* true: this encoder takes its frames through system memory, so the caller reroutes to the
+ * fallback encoder instead of creating the texture one */
+static bool amf_feed_through_memory(obs_data_t *settings, const char *enc_name)
+{
+	const amf_feed_opts feed = amf_get_feed_opts(settings);
+	const char *mode = obs_data_get_string(settings, "frame_feed");
+	const char *why;
+	bool memory;
+
+	if (feed.memory || feed.texture) {
+		memory = feed.memory;
+		why = "feed= in the options box";
+	} else if (astrcmpi(mode, "memory") == 0) {
+		memory = true;
+		why = "set in the encoder settings";
+	} else if (astrcmpi(mode, "texture") == 0) {
+		memory = false;
+		why = "set in the encoder settings";
+	} else {
+		memory = amf_gpu_scheduling_enabled();
+		why = memory ? "automatic: hardware-accelerated GPU scheduling is on"
+			     : "automatic: hardware-accelerated GPU scheduling is off";
+	}
+
+	blog(LOG_INFO, "[%s] frame hand-over: %s (%s)", enc_name, memory ? "system memory" : "direct texture", why);
+	return memory;
+}
 
 static bool amf_init_d3d11(amf_texencode *enc)
 try {
@@ -891,48 +967,25 @@ try {
 
 	get_tex_from_handle(enc, handle, &km, &input_tex);
 
-	if (enc->feed_amf_surface) {
-		/* ------------------------------------ */
-		/* feed=amf: copy into a surface the    */
-		/* AMF context allocated itself         */
+	/* ------------------------------------ */
+	/* get an output tex                    */
 
-		res = enc->amf_context->AllocSurface(AMF_MEMORY_DX11, enc->amf_format, enc->cx, enc->cy, &amf_surf);
-		if (res != AMF_OK) {
-			*next_key = lock_key;
-			throw amf_error("AllocSurface failed", res);
-		}
+	get_output_tex(enc, output_tex, input_tex);
 
-		ID3D11Texture2D *amf_tex = (ID3D11Texture2D *)amf_surf->GetPlaneAt(0)->GetNative();
-		UINT amf_tex_index = 0;
-		UINT amf_tex_index_size = sizeof(amf_tex_index);
-		amf_tex->GetPrivateData(amf_texture_array_index_guid, &amf_tex_index_size, &amf_tex_index);
+	/* ------------------------------------ */
+	/* copy to output tex                   */
 
-		km->AcquireSync(lock_key, INFINITE);
-		context->CopySubresourceRegion((ID3D11Resource *)amf_tex, amf_tex_index, 0, 0, 0,
-					       (ID3D11Resource *)input_tex.Get(), 0, nullptr);
-		context->Flush();
-		km->ReleaseSync(*next_key);
-	} else {
-		/* ------------------------------------ */
-		/* get an output tex                    */
+	km->AcquireSync(lock_key, INFINITE);
+	context->CopyResource((ID3D11Resource *)output_tex.Get(), (ID3D11Resource *)input_tex.Get());
+	context->Flush();
+	km->ReleaseSync(*next_key);
 
-		get_output_tex(enc, output_tex, input_tex);
+	/* ------------------------------------ */
+	/* map output tex to amf surface        */
 
-		/* ------------------------------------ */
-		/* copy to output tex                   */
-
-		km->AcquireSync(lock_key, INFINITE);
-		context->CopyResource((ID3D11Resource *)output_tex.Get(), (ID3D11Resource *)input_tex.Get());
-		context->Flush();
-		km->ReleaseSync(*next_key);
-
-		/* ------------------------------------ */
-		/* map output tex to amf surface        */
-
-		res = enc->amf_context->CreateSurfaceFromDX11Native(output_tex, &amf_surf, enc);
-		if (res != AMF_OK) {
-			throw amf_error("CreateSurfaceFromDX11Native failed", res);
-		}
+	res = enc->amf_context->CreateSurfaceFromDX11Native(output_tex, &amf_surf, enc);
+	if (res != AMF_OK) {
+		throw amf_error("CreateSurfaceFromDX11Native failed", res);
 	}
 
 	int64_t last_ts = convert_to_amf_ts(enc, pts - 1);
@@ -941,7 +994,7 @@ try {
 	amf_surf->SetPts(cur_ts);
 	amf_surf->SetProperty(L"PTS", pts);
 
-	if (output_tex) {
+	{
 		std::scoped_lock lock(enc->textures_mutex);
 		enc->active_textures[amf_surf.GetPtr()] = output_tex;
 	}
@@ -1302,6 +1355,7 @@ static void amf_avc_defaults(obs_data_t *settings)
 	obs_data_set_default_string(settings, "preset", "quality");
 	obs_data_set_default_string(settings, "profile", "high");
 	obs_data_set_default_int(settings, "bf", 2);
+	obs_data_set_default_string(settings, "frame_feed", "auto");
 }
 
 static bool rate_control_modified(obs_properties_t *ppts, obs_property_t *p, obs_data_t *settings)
@@ -1378,6 +1432,13 @@ static obs_properties_t *amf_properties_internal(amf_codec_type codec)
 	if (amf_codec_type::AVC == codec || amf_codec_type::AV1 == codec) {
 		obs_properties_add_int(props, "bf", obs_module_text("BFrames"), 0, 5, 1);
 	}
+
+	p = obs_properties_add_list(props, "frame_feed", obs_module_text("AMF.FrameFeed"), OBS_COMBO_TYPE_LIST,
+				    OBS_COMBO_FORMAT_STRING);
+	obs_property_list_add_string(p, obs_module_text("AMF.FrameFeed.auto"), "auto");
+	obs_property_list_add_string(p, obs_module_text("AMF.FrameFeed.texture"), "texture");
+	obs_property_list_add_string(p, obs_module_text("AMF.FrameFeed.memory"), "memory");
+	obs_property_set_long_description(p, obs_module_text("AMF.FrameFeed.ToolTip"));
 
 	p = obs_properties_add_text(props, "ffmpeg_opts", obs_module_text("AMFOpts"), OBS_TEXT_DEFAULT);
 	obs_property_set_long_description(p, obs_module_text("AMFOpts.ToolTip"));
@@ -1807,9 +1868,8 @@ static void *amf_avc_create_texencode(obs_data_t *settings, obs_encoder_t *encod
 try {
 	check_texture_encode_capability(encoder, amf_codec_type::AVC);
 
-	const amf_feed_opts feed = amf_get_feed_opts(settings);
-	if (feed.memory) {
-		throw "feed=memory is set: the frames go through system memory (not an error)";
+	if (amf_feed_through_memory(settings, "texture-amf-h264")) {
+		return obs_encoder_create_rerouted(encoder, "h264_fallback_amf");
 	}
 
 	std::unique_ptr<amf_texencode> enc = std::make_unique<amf_texencode>();
@@ -1818,20 +1878,6 @@ try {
 
 	if (!amf_init_d3d11(enc.get())) {
 		throw "Failed to create D3D11";
-	}
-
-	enc->feed_amf_surface = feed.amf_surface;
-	if (feed.amf_surface) {
-		info("frame feed: feed=amf, frames are copied into surfaces the AMF context allocates");
-	}
-	if (feed.has_priority) {
-		ComQIPtr<IDXGIDevice> dxgi_device(enc->device);
-		const HRESULT hr = dxgi_device ? dxgi_device->SetGPUThreadPriority(feed.priority) : E_NOINTERFACE;
-		if (SUCCEEDED(hr)) {
-			info("frame feed: GPU thread priority of the encoder device set to %d", feed.priority);
-		} else {
-			warn("frame feed: SetGPUThreadPriority(%d) failed: 0x%lX", feed.priority, hr);
-		}
 	}
 
 	amf_avc_create_internal(enc.get(), settings);
@@ -2230,6 +2276,10 @@ static void *amf_hevc_create_texencode(obs_data_t *settings, obs_encoder_t *enco
 try {
 	check_texture_encode_capability(encoder, amf_codec_type::HEVC);
 
+	if (amf_feed_through_memory(settings, "texture-amf-h265")) {
+		return obs_encoder_create_rerouted(encoder, "h265_fallback_amf");
+	}
+
 	std::unique_ptr<amf_texencode> enc = std::make_unique<amf_texencode>();
 	enc->encoder = encoder;
 	enc->encoder_str = "texture-amf-h265";
@@ -2299,6 +2349,7 @@ static void amf_hevc_defaults(obs_data_t *settings)
 	obs_data_set_default_int(settings, "bitrate", 6000);
 	obs_data_set_default_int(settings, "cqp", 20);
 	obs_data_set_default_string(settings, "preset", "quality");
+	obs_data_set_default_string(settings, "frame_feed", "auto");
 }
 
 static void register_hevc()
@@ -2643,6 +2694,10 @@ static void *amf_av1_create_texencode(obs_data_t *settings, obs_encoder_t *encod
 try {
 	check_texture_encode_capability(encoder, amf_codec_type::AV1);
 
+	if (amf_feed_through_memory(settings, "texture-amf-av1")) {
+		return obs_encoder_create_rerouted(encoder, "av1_fallback_amf");
+	}
+
 	std::unique_ptr<amf_texencode> enc = std::make_unique<amf_texencode>();
 	enc->encoder = encoder;
 	enc->encoder_str = "texture-amf-av1";
@@ -2714,6 +2769,7 @@ static void amf_av1_defaults(obs_data_t *settings)
 	obs_data_set_default_string(settings, "rate_control", "CBR");
 	obs_data_set_default_string(settings, "preset", "highQuality");
 	obs_data_set_default_int(settings, "bf", 2);
+	obs_data_set_default_string(settings, "frame_feed", "auto");
 }
 
 static void register_av1()
