@@ -52,7 +52,12 @@
 #define NUM_ENCODE_TEXTURES 10
 #define NUM_ENCODE_TEXTURE_FRAMES_TO_WAIT 1
 #define RETIME_HIST 512 /* Phase 5b: video frames of (timestamp, pts) history, 8.5 s at 60 fps */
-#define RETIME_RATE_HIST 32 /* Phase 5b: one (time, video file time) sample per second for the rate */
+/* Phase 5b: the rate of the video file time is measured over the last
+ * (RETIME_RATE_HIST - 1) samples, RETIME_RATE_STEP_NS apart: two seconds
+ * (31 s up to 33.0.1-46, see retime_rate_update) */
+#define RETIME_RATE_HIST 9
+#define RETIME_RATE_STEP_NS 250000000ULL
+#define RETIME_RATE_MIN_SPAN 1.0 /* seconds of history before the measured rate is used */
 
 static inline int64_t packet_dts_usec(struct encoder_packet *packet)
 {
@@ -1459,8 +1464,9 @@ struct obs_encoder {
 	uint64_t retime_last_ts;        /* timestamp of the last audio chunk seen by the follower */
 	int retime_delta;               /* samples per second currently added (negative: removed) */
 	/* the rate of the video file time against real time, measured over the
-	 * last RETIME_RATE_HIST seconds (1 = real time; 0.9967 for a 59.8 fps
-	 * game): the trim's feed-forward, so that the lag has nothing to carry */
+	 * last two seconds (RETIME_RATE_HIST; 1 = real time; 0.9967 for a
+	 * 59.8 fps game): the trim's feed-forward, so that the lag has nothing
+	 * to carry */
 	struct retime_rate_mark {
 		uint64_t ts;
 		double vtime;

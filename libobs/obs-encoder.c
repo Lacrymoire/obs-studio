@@ -1996,14 +1996,22 @@ static void retime_reset(struct obs_encoder *encoder)
 	encoder->retime_rate_warned = false;
 }
 
-/* The rate of the video file time against real time, from one (time, file
- * time) sample per second over the last RETIME_RATE_HIST seconds.  It is the
+/* The rate of the video file time against real time, from (time, file time)
+ * samples RETIME_RATE_STEP_NS apart over the last two seconds.  It is the
  * trim's feed-forward: a 59.8 fps game needs 0.33 % of the audio removed
  * whatever the lag is, and a controller that derives the whole trim from the
  * lag has to hold a lag to do it (3.4 ms per 0.33 %) and saturates when the
  * game runs more than its limit slow (58.5 fps: the audio ran 10 s long in 77
  * minutes with a 1 % limit).  With the rate measured, the lag term only
- * corrects the residual. */
+ * corrects the residual.
+ * The window was 31 s up to 33.0.1-46.  That is right for a game that holds
+ * its rate, but when the file's rate steps (a frame pattern taken or given
+ * up, a 60 fps game sagging to 58.5 under 1/1) the measured rate took half a
+ * minute to arrive and the lag carried the difference meanwhile: 10 ms of
+ * audio offset per percent, 60 ms and more on the saved logs with rate
+ * changes.  Two seconds follow a step within the time the lag filter needs
+ * anyway; the measurement noise of a 2 s window (a tick a millisecond off
+ * is 0.05 %, a cent of pitch) is not audible. */
 static void retime_rate_update(struct obs_encoder *encoder, uint64_t ts, double vtime)
 {
 	long n = encoder->retime_rate_n;
@@ -2012,7 +2020,7 @@ static void retime_rate_update(struct obs_encoder *encoder, uint64_t ts, double 
 
 	if (n) {
 		const struct retime_rate_mark *last = &encoder->retime_rate_hist[(n - 1) % RETIME_RATE_HIST];
-		if (ts < last->ts + 1000000000ULL)
+		if (ts < last->ts + RETIME_RATE_STEP_NS)
 			return;
 	}
 	encoder->retime_rate_hist[n % RETIME_RATE_HIST].ts = ts;
@@ -2021,8 +2029,8 @@ static void retime_rate_update(struct obs_encoder *encoder, uint64_t ts, double 
 
 	oldest = &encoder->retime_rate_hist[(n > RETIME_RATE_HIST ? n - RETIME_RATE_HIST : 0) % RETIME_RATE_HIST];
 	span = (double)(ts - oldest->ts) * 1e-9;
-	if (span < 4.0)
-		return; /* the lag term alone for the first seconds */
+	if (span < RETIME_RATE_MIN_SPAN)
+		return; /* the lag term alone for the first second */
 	rate = (vtime - oldest->vtime) / span;
 	if (rate < 0.5 || rate > 2.0)
 		return; /* not a rate: the history was reset or the clock jumped */
